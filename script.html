@@ -1,0 +1,2663 @@
+<script>
+  // Browser storage that never crashes (some browsers block it when the app is shown inside another website's frame).
+  const appStore = (() => {
+    try {
+      localStorage.setItem('__t', '1'); localStorage.removeItem('__t');
+      return localStorage;
+    } catch (e) {
+      const mem = {};
+      return {
+        getItem: k => (k in mem ? mem[k] : null),
+        setItem: (k, v) => { mem[k] = String(v); },
+        removeItem: k => { delete mem[k]; }
+      };
+    }
+  })();
+
+  // ================= STATE =================
+  let currentUser = null;
+  let currentRole = 'admin';
+  let currentPage = 'dashboard';
+  let categoriesCache = [];
+  let settingsCache = {};
+
+  // ================= HELPERS =================
+  function run(fnName, ...args) {
+    return new Promise((resolve, reject) => {
+      google.script.run
+        .withSuccessHandler(resolve)
+        .withFailureHandler(err => reject(new Error(err && err.message ? err.message : String(err))))
+        [fnName](...args);
+    });
+  }
+
+  function showToast(msg, isError) {
+    const el = document.createElement('div');
+    el.className = 'toast';
+    if (isError) el.style.background = '#dc2626';
+    el.textContent = msg;
+    document.getElementById('toastContainer').appendChild(el);
+    setTimeout(() => el.remove(), 3200);
+  }
+
+  function esc(str) {
+    if (str === undefined || str === null) return '';
+    return String(str).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+
+  function typeBadgeHtml(type) {
+    if (type === 'Stage') return `<span class="badge-stage">🎭 Stage</span>`;
+    if (type === 'Sports') return `<span class="badge-sports">⚽ Sports</span>`;
+    return `<span class="badge-nonstage">📝 Non-Stage</span>`;
+  }
+
+
+  // ---- STUDENT PHOTOS ----
+  function avatarHtml(name, photoUrl, size) {
+    size = size || 40;
+    const initials = String(name || '?').split(' ').filter(Boolean).map(w => w[0]).slice(0, 2).join('').toUpperCase();
+    const base = `width:${size}px; height:${size}px; border-radius:50%; flex-shrink:0;`;
+    const fallback = `<div style="${base} display:inline-flex; align-items:center; justify-content:center; background:linear-gradient(135deg,#6C5CE7,#E91E8C); color:#fff; font-weight:800; font-size:${Math.round(size * 0.38)}px;">${esc(initials)}</div>`;
+    if (!photoUrl) return fallback;
+    return `<img src="${esc(photoUrl)}" alt="" style="${base} object-fit:cover;" data-fb="${esc(fallback)}" onerror="this.outerHTML=this.dataset.fb">`;
+  }
+
+  function resizeImageToBase64(file, maxSide) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Could not read the image'));
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = () => reject(new Error('That file is not a valid image'));
+        img.onload = () => {
+          const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+          const w = Math.round(img.width * scale);
+          const h = Math.round(img.height * scale);
+          const canvas = document.createElement('canvas');
+          canvas.width = w; canvas.height = h;
+          canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+          resolve(canvas.toDataURL('image/jpeg', 0.85).split(',')[1]);
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  // Opens the file picker, resizes the photo in the browser, uploads it, then refreshes the page.
+  function pickStudentPhoto(chestNo) {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.onchange = async () => {
+      const file = input.files[0];
+      if (!file) return;
+      showToast('Uploading photo…');
+      try {
+        const base64 = await resizeImageToBase64(file, 400);
+        const res = await run('uploadStudentPhoto', chestNo, base64, 'image/jpeg', currentUser.username);
+        if (res && res.success) {
+          showToast('Photo saved');
+          navigateTo(currentPage);
+        } else {
+          showToast((res && res.message) || 'Could not save photo', true);
+        }
+      } catch (e) {
+        showToast('Error: ' + e.message, true);
+      }
+    };
+    input.click();
+  }
+
+  // ================= FALLING RIBBONS / CONFETTI =================
+  const CONFETTI_COLORS = ['#6C5CE7', '#E91E8C', '#F5C518', '#16a34a', '#2563eb', '#f59e0b'];
+  const confettiTimers = {};
+
+  function startConfetti(containerId) {
+    stopConfetti(containerId);
+    const container = document.getElementById(containerId);
+    if (!container) return;
+    container.innerHTML = '';
+
+    function spawnPiece() {
+      const el = document.getElementById(containerId);
+      if (!el) { stopConfetti(containerId); return; }
+      const piece = document.createElement('div');
+      piece.className = 'confetti-piece';
+      piece.style.left = (Math.random() * 100) + '%';
+      piece.style.background = CONFETTI_COLORS[Math.floor(Math.random() * CONFETTI_COLORS.length)];
+      piece.style.width = (6 + Math.random() * 6) + 'px';
+      piece.style.height = (12 + Math.random() * 10) + 'px';
+      piece.style.borderRadius = Math.random() > 0.5 ? '50%' : '2px';
+      const duration = 3 + Math.random() * 3;
+      piece.style.animationDuration = duration + 's';
+      piece.style.animationDelay = (Math.random() * 0.3) + 's';
+      el.appendChild(piece);
+      setTimeout(() => piece.remove(), (duration + 0.3) * 1000);
+    }
+
+    for (let i = 0; i < 18; i++) setTimeout(spawnPiece, Math.random() * 1500);
+    confettiTimers[containerId] = setInterval(spawnPiece, 220);
+  }
+
+  function stopConfetti(containerId) {
+    if (confettiTimers[containerId]) {
+      clearInterval(confettiTimers[containerId]);
+      delete confettiTimers[containerId];
+    }
+  }
+
+  const BALLOON_COLORS = ['#E91E8C', '#6C5CE7', '#F5C518', '#16a34a', '#2563eb', '#f97316'];
+  const balloonTimers = {};
+
+  function startBalloons(containerId) {
+    stopBalloons(containerId);
+    const container = document.getElementById(containerId);
+    if (!container) return;
+
+    function spawnBalloon() {
+      const el = document.getElementById(containerId);
+      if (!el) { stopBalloons(containerId); return; }
+      const balloon = document.createElement('div');
+      balloon.className = 'balloon-piece';
+      balloon.style.left = (Math.random() * 92) + '%';
+      balloon.style.background = BALLOON_COLORS[Math.floor(Math.random() * BALLOON_COLORS.length)];
+      const w = 28 + Math.random() * 16;
+      balloon.style.width = w + 'px';
+      balloon.style.height = (w * 1.25) + 'px';
+      const duration = 7 + Math.random() * 5;
+      balloon.style.animationDuration = duration + 's';
+      balloon.style.animationDelay = (Math.random() * 0.6) + 's';
+      el.appendChild(balloon);
+      setTimeout(() => balloon.remove(), (duration + 0.6) * 1000);
+    }
+
+    for (let i = 0; i < 6; i++) setTimeout(spawnBalloon, Math.random() * 3000);
+    balloonTimers[containerId] = setInterval(spawnBalloon, 900);
+  }
+
+  function stopBalloons(containerId) {
+    if (balloonTimers[containerId]) {
+      clearInterval(balloonTimers[containerId]);
+      delete balloonTimers[containerId];
+    }
+  }
+
+  // ================= LATEST RESULT PODIUM =================
+  const podiumTimers = {};
+
+  function stopPodiumRotation(containerId) {
+    if (podiumTimers[containerId]) {
+      clearInterval(podiumTimers[containerId]);
+      delete podiumTimers[containerId];
+    }
+  }
+
+  function podiumHtml(data, index, total) {
+    const medals = { '1': '🥇 1st', '2': '🥈 2nd', '3': '🥉 3rd' };
+    const boxesHtml = data.podium.map((r, i) => {
+      const pos = String(i + 1);
+      if (!r) {
+        return `<div class="podium-box podium-box-${pos} podium-box-empty"><div class="podium-medal">${medals[pos]}</div><div class="podium-empty-text">Not yet announced</div></div>`;
+      }
+      const initials = (r.studentName || '?').split(' ').filter(Boolean).map(w => w[0]).slice(0, 2).join('').toUpperCase();
+      const photoHtml = r.photoUrl
+        ? `<img class="podium-photo" src="${esc(r.photoUrl)}" onerror="this.outerHTML='<div class=&quot;podium-avatar&quot;>${initials}</div>'">`
+        : `<div class="podium-avatar">${initials}</div>`;
+      return `
+        <div class="podium-box podium-box-${pos}">
+          <div class="podium-medal">${medals[pos]}</div>
+          ${photoHtml}
+          <div class="podium-name">${esc(r.studentName)}</div>
+          ${r.teamName ? `<div class="podium-team">${esc(r.teamName)}</div>` : ''}
+          ${r.grade ? `<div class="podium-grade">Grade ${esc(r.grade)}</div>` : ''}
+          <div class="podium-points">${r.points} pts</div>
+        </div>`;
+    }).join('');
+
+    return `
+      <div class="podium-wrap">
+        <div class="podium-title">🎉 Latest Result — ${esc(data.competitionName)}${total > 1 ? ` <span style="font-weight:600; opacity:.7;">(${index + 1}/${total})</span>` : ''}</div>
+        <div class="podium-boxes">${boxesHtml}</div>
+      </div>`;
+  }
+
+  // Shows every published result one after another, switching every 3 seconds.
+  async function renderLatestResultPodium(containerId) {
+    stopPodiumRotation(containerId);
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    try {
+      const all = (await run('getAllPodiums')) || [];
+      if (!all.length) { el.innerHTML = ''; return; }
+
+      let index = 0;
+      el.style.transition = 'opacity .3s';
+      el.innerHTML = podiumHtml(all[0], 0, all.length);
+      if (all.length < 2) return;
+
+      podiumTimers[containerId] = setInterval(() => {
+        const target = document.getElementById(containerId);
+        if (!target) { stopPodiumRotation(containerId); return; }
+        index = (index + 1) % all.length;
+        target.style.opacity = '0';
+        setTimeout(() => {
+          const t = document.getElementById(containerId);
+          if (!t) return;
+          t.innerHTML = podiumHtml(all[index], index, all.length);
+          t.style.opacity = '1';
+        }, 300);
+      }, 3000);
+    } catch (e) {
+      el.innerHTML = '';
+    }
+  }
+
+  // ================= BRANDING =================
+  const BRAND_NAME = 'JK Creations 8129683682';
+  // Replaces every "FEST HELPER" text on the page (e.g. the footer) with the brand name.
+  function applyBranding() {
+    if (typeof document.createTreeWalker !== 'function') return;
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    nodes.forEach(n => {
+      if (/fest helper/i.test(n.nodeValue)) n.nodeValue = n.nodeValue.replace(/fest helper/gi, BRAND_NAME);
+    });
+  }
+
+  // Guarantees the brand line is shown at the bottom of every page (only adds it if no footer shows it yet).
+  function ensureBrandFooter() {
+    const content = document.getElementById('pageContent');
+    if (!content || !content.parentNode) return;
+    const old = document.getElementById('brandFooter');
+    if (old) return;
+    if ((document.body.innerText || '').indexOf(BRAND_NAME) !== -1) return;
+    const f = document.createElement('div');
+    f.id = 'brandFooter';
+    f.style.cssText = 'text-align:center; padding:28px 0 14px; font-size:13px; color:var(--text-muted);';
+    f.innerHTML = '© 2026 <b style="background:linear-gradient(90deg,#6C5CE7,#E91E8C); -webkit-background-clip:text; background-clip:text; color:transparent;">' + BRAND_NAME + '</b> — All Rights Reserved';
+    content.parentNode.appendChild(f);
+  }
+
+  // ================= THEME =================
+  function toggleTheme() {
+    const body = document.body;
+    const next = body.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    body.setAttribute('data-theme', next);
+    appStore.setItem('fh_theme', next);
+  }
+  (function initTheme() {
+    const saved = appStore.getItem('fh_theme');
+    if (saved) document.body.setAttribute('data-theme', saved);
+  })();
+  document.getElementById('loginThemeToggle').onclick = toggleTheme;
+
+  // Close any open "Register for Competitions" search dropdown when clicking outside it
+  document.addEventListener('click', (e) => {
+    document.querySelectorAll('.reg-search-dropdown:not(.hidden)').forEach(dropdown => {
+      const wrap = dropdown.closest('.reg-search-wrap');
+      if (wrap && !wrap.contains(e.target)) dropdown.classList.add('hidden');
+    });
+  });
+
+  // Allow pressing Enter in either login field to submit
+  ['loginUsername', 'loginPassword'].forEach(id => {
+    document.getElementById(id).addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        doLogin();
+      }
+    });
+  });
+
+  // Allow pressing Enter in the password-change modal to submit
+  ['pwOld', 'pwNew', 'pwConfirm'].forEach(id => {
+    document.getElementById(id).addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitPasswordChange();
+      }
+    });
+  });
+
+  // ================= INIT / LOGIN SCREEN =================
+  window.addEventListener('DOMContentLoaded', async () => {
+    applyBranding();
+    // Safety net: if the server hasn't answered after 20 s, never leave the spinner on forever — show the login screen.
+    setTimeout(() => {
+      if (!currentUser) {
+        hideStartupLoader();
+        document.getElementById('loginScreen').classList.remove('hidden');
+      }
+    }, 20000);
+
+    const cachedSettings = appStore.getItem('fh_settings_cache');
+    if (cachedSettings) {
+      try {
+        const s = JSON.parse(cachedSettings);
+        document.getElementById('eventNameTitle').textContent = s.eventName || 'FEST PROGRAMME HELPER';
+        document.getElementById('orgNameSubtitle').textContent = s.orgName || '';
+      } catch (e) { /* ignore */ }
+    }
+
+    // Restore a remembered session so refreshing the page doesn't log you out
+    const savedSession = appStore.getItem('fh_session');
+    if (savedSession) {
+      try {
+        const session = JSON.parse(savedSession);
+        const res = await run('validateSession', session.username, session.role);
+        if (res.success) {
+          currentUser = res;
+          settingsCache = res.settings;
+          categoriesCache = res.categories || [];
+          appStore.setItem('fh_settings_cache', JSON.stringify(settingsCache));
+          enterApp();
+          return;
+        } else {
+          appStore.removeItem('fh_session');
+        }
+      } catch (e) {
+        appStore.removeItem('fh_session');
+      }
+    }
+
+    try {
+      settingsCache = await run('getSettings');
+      appStore.setItem('fh_settings_cache', JSON.stringify(settingsCache));
+      document.getElementById('eventNameTitle').textContent = settingsCache.eventName || 'FEST PROGRAMME HELPER';
+      document.getElementById('orgNameSubtitle').textContent = settingsCache.orgName || '';
+    } catch (e) { /* ignore */ }
+
+    hideStartupLoader();
+    document.getElementById('loginScreen').classList.remove('hidden');
+  });
+
+  const roleLabels = { team: 'Team Login ID', jury: 'Jury Username', admin: 'Admin Username', student: 'Chest Number' };
+
+  function switchRoleTab(role) {
+    currentRole = role;
+    document.querySelectorAll('.role-tab').forEach(t => t.classList.toggle('active', t.dataset.role === role));
+    document.getElementById('loginIdLabel').textContent = roleLabels[role];
+    document.getElementById('loginError').textContent = '';
+  }
+
+  async function doLogin() {
+    const username = document.getElementById('loginUsername').value.trim();
+    const password = document.getElementById('loginPassword').value.trim();
+    const errEl = document.getElementById('loginError');
+    errEl.textContent = '';
+    if (!username || !password) { errEl.textContent = 'Please enter login ID and password'; return; }
+
+    const btn = document.getElementById('loginBtn');
+    btn.innerHTML = '<span class="spinner"></span>';
+
+    try {
+      const boot = await run('bootstrapApp', username, password, currentRole);
+      const res = boot.loginResult;
+      if (!res.success) {
+        errEl.textContent = res.message;
+        btn.textContent = 'Login →';
+        return;
+      }
+      currentUser = res;
+      settingsCache = boot.settings;
+      categoriesCache = boot.categories || [];
+      appStore.setItem('fh_settings_cache', JSON.stringify(settingsCache));
+      appStore.setItem('fh_session', JSON.stringify({ username: res.username, role: res.role }));
+      enterApp();
+      if (res.mustChangePassword) openPasswordModal(true);
+    } catch (e) {
+      errEl.textContent = 'Login failed: ' + e.message;
+      btn.textContent = 'Login →';
+    }
+  }
+
+  function logout(reason) {
+    currentUser = null;
+    appStore.removeItem('fh_session');
+    document.getElementById('appShell').classList.add('hidden');
+    document.getElementById('loginScreen').classList.remove('hidden');
+    document.getElementById('loginUsername').value = '';
+    document.getElementById('loginPassword').value = '';
+    document.getElementById('loginBtn').textContent = 'Login →';
+    stopIdleTimer();
+    stopConfetti('scoreboardConfetti');
+    stopBalloons('scoreboardConfetti');
+    stopPodiumRotation('latestResultArea');
+    if (reason) showToast(reason, true);
+  }
+
+  // ================= AUTO-LOGOUT ON INACTIVITY =================
+  const IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
+  let idleTimer = null;
+
+  function resetIdleTimer() {
+    if (!currentUser) return;
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      if (currentUser) logout('You were logged out after 5 minutes of inactivity');
+    }, IDLE_TIMEOUT_MS);
+  }
+
+  function stopIdleTimer() {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+
+  ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll', 'click'].forEach(evt => {
+    document.addEventListener(evt, resetIdleTimer, { passive: true });
+  });
+
+  // ================= PUBLIC SCOREBOARD (no login required) =================
+  let publicView = 'teams';
+  let publicCategoriesCache = [];
+  let publicTopStudCat = null;
+
+  async function showPublicScoreboard() {
+    document.getElementById('loginScreen').classList.add('hidden');
+    document.getElementById('publicScoreboardScreen').classList.remove('hidden');
+    document.getElementById('publicScoreboardTitle').textContent = '🏆 ' + (settingsCache.eventName || 'Scoreboard');
+    document.getElementById('publicScoreboardOrg').textContent = settingsCache.orgName || '';
+    publicView = 'teams';
+    startConfetti('publicScoreboardConfetti');
+    startBalloons('publicScoreboardConfetti');
+    await renderPublicBoard();
+  }
+
+  async function setPublicView(view) {
+    publicView = view;
+    await renderPublicBoard();
+  }
+
+  async function setPublicTopStudCat(id) {
+    publicTopStudCat = id;
+    await renderPublicBoard();
+  }
+
+  async function renderPublicBoard() {
+    const body = document.getElementById('publicScoreboardBody');
+    body.innerHTML = '<div class="empty-state"><span class="spinner" style="border-top-color:var(--accent-1); border-color:rgba(108,92,231,.25);"></span></div>';
+
+    const tabsHtml = `
+      <div class="pill-row" style="margin-bottom:16px;">
+        <button class="pill ${publicView === 'teams' ? 'active' : ''}" onclick="setPublicView('teams')">🥇 Team Scoreboard</button>
+        <button class="pill ${publicView === 'students' ? 'active' : ''}" onclick="setPublicView('students')">🌟 Top Students</button>
+      </div>
+    `;
+
+    try {
+      if (publicView === 'teams') {
+        const board = (await run('getScoreboard')) || [];
+        body.innerHTML = `<div class="page-title">🥇 Scoreboard</div>` + tabsHtml + `<div class="banner">🏆 Overall Rankings 🏆</div>` + renderRankBoard(board) + `<div id="publicLatestResultArea"></div>`;
+        renderLatestResultPodium('publicLatestResultArea');
+      } else {
+        if (!publicCategoriesCache.length) {
+          publicCategoriesCache = (await run('getCategories')) || [];
+        }
+        if (!publicTopStudCat && publicCategoriesCache[0]) publicTopStudCat = publicCategoriesCache[0].ID;
+        const data = await run('getTopStudents', publicTopStudCat);
+        const catPills = publicCategoriesCache.map(c => `<button class="pill ${publicTopStudCat === c.ID ? 'active' : ''}" onclick="setPublicTopStudCat('${c.ID}')">${esc(c.Name)}</button>`).join('');
+        body.innerHTML = `<div class="page-title">🌟 Top Students</div>` + tabsHtml + `<div class="pill-row">${catPills}</div>` + renderTopStudentsSection(data);
+      }
+    } catch (e) {
+      body.innerHTML = tabsHtml + '<div class="empty-state">Could not load data. Please try again.</div>';
+    }
+  }
+
+  function hidePublicScoreboard() {
+    stopConfetti('publicScoreboardConfetti');
+    stopBalloons('publicScoreboardConfetti');
+    stopPodiumRotation('publicLatestResultArea');
+    document.getElementById('publicScoreboardScreen').classList.add('hidden');
+    document.getElementById('loginScreen').classList.remove('hidden');
+  }
+
+  // ================= PASSWORD CHANGE =================
+  function openPasswordModal(forced) {
+    document.getElementById('pwModal').classList.remove('hidden');
+    document.getElementById('pwCancelBtn').style.display = forced ? 'none' : 'inline-flex';
+    document.getElementById('pwOld').value = '';
+    document.getElementById('pwNew').value = '';
+    document.getElementById('pwConfirm').value = '';
+    document.getElementById('pwError').textContent = '';
+  }
+  function closePasswordModal() {
+    document.getElementById('pwModal').classList.add('hidden');
+  }
+  async function submitPasswordChange() {
+    const oldPw = document.getElementById('pwOld').value;
+    const newPw = document.getElementById('pwNew').value;
+    const confirmPw = document.getElementById('pwConfirm').value;
+    const errEl = document.getElementById('pwError');
+    if (newPw !== confirmPw) { errEl.textContent = 'New passwords do not match'; return; }
+    try {
+      const res = await run('changePassword', currentUser.username, oldPw, newPw);
+      if (!res.success) { errEl.textContent = res.message; return; }
+      showToast('Password updated!');
+      closePasswordModal();
+    } catch (e) { errEl.textContent = e.message; }
+  }
+
+  // ================= APP SHELL =================
+  function toggleSidebar() {
+    const sb = document.getElementById('sidebar');
+    const bd = document.getElementById('sidebarBackdrop');
+    if (window.innerWidth <= 900) {
+      const open = sb.classList.toggle('open');
+      if (bd) bd.classList.toggle('show', open);
+    } else {
+      sb.classList.toggle('collapsed');   // PC: hide/show sidebar
+    }
+  }
+  function closeSidebarMobile() {
+    document.getElementById('sidebar').classList.remove('open');
+    const bd = document.getElementById('sidebarBackdrop');
+    if (bd) bd.classList.remove('show');
+  }
+  window.addEventListener('resize', () => {
+    if (window.innerWidth > 900) closeSidebarMobile();
+  });
+
+  const NAV = {
+    admin: [
+      ['dashboard', '📊', 'Dashboard'],
+      ['teams', '👥', 'Teams'],
+      ['competitions', '🏆', 'Competitions'],
+      ['attendance', '📋', 'Attendance & Codes'],
+      ['judgepanel', '⚖️', 'Judge Panel / Results'],
+      ['scoreboard', '🥇', 'Scoreboard'],
+      ['topstudents', '🌟', 'Top Students'],
+      ['individualmarks', '📋', 'Individual Mark List'],
+      ['allstudents', '👤', 'All Students'],
+      ['bonusminus', '💰', 'Bonus/Minus Points'],
+      ['categories', '📁', 'Categories'],
+      ['search', '🔍', 'Search'],
+      ['pdfdownloads', '📄', 'PDF Downloads'],
+      ['chestcards', '🎫', 'Chest Cards'],
+      ['importexport', '💾', 'Import/Export'],
+      ['schedule', '📅', 'Schedule'],
+      ['itemreg', '🎵', 'Item Registration'],
+      ['jurymanage', '🧑‍⚖️', 'Jury Accounts'],
+      ['settings', '⚙️', 'Settings']
+    ],
+    jury: [
+      ['judgepanel', '⚖️', 'Judge Panel / Results'],
+      ['scoreboard', '🥇', 'Scoreboard'],
+      ['topstudents', '🌟', 'Top Students'],
+      ['individualmarks', '📋', 'Individual Mark List'],
+      ['search', '🔍', 'Search']
+    ],
+    team: [
+      ['dashboard', '📊', 'Dashboard'],
+      ['myteam', '👥', 'My Team'],
+      ['registercomp', '📝', 'Register for Competitions'],
+      ['itemreg', '🎵', 'Item Registration'],
+      ['participation', '📋', 'Participation List'],
+      ['competitions', '🏆', 'Competitions'],
+      ['scoreboard', '🥇', 'Scoreboard'],
+      ['topstudents', '🌟', 'Top Students'],
+      ['individualmarks', '📋', 'Individual Mark List']
+    ],
+    student: [
+      ['myresults', '🎓', 'My Results'],
+      ['competitions', '🏆', 'Competitions'],
+      ['scoreboard', '🥇', 'Scoreboard'],
+      ['topstudents', '🌟', 'Top Students'],
+      ['individualmarks', '📋', 'Individual Mark List']
+    ]
+  };
+
+  function hideStartupLoader() {
+    const loader = document.getElementById('startupLoader');
+    if (loader) loader.remove();
+  }
+
+  function enterApp() {
+    hideStartupLoader();
+    applyBranding();
+    document.getElementById('loginScreen').classList.add('hidden');
+    document.getElementById('appShell').classList.remove('hidden');
+    resetIdleTimer();
+    document.getElementById('sbEventName').textContent = settingsCache.eventName || BRAND_NAME;
+    document.getElementById('sbOrgName').textContent = settingsCache.orgName || '';
+    document.getElementById('topUserName').textContent = currentUser.displayName || currentUser.username;
+    document.getElementById('topUserRole').textContent = currentUser.role.toUpperCase();
+    buildNav();
+    const firstPage = NAV[currentUser.role][0][0];
+    navigateTo(firstPage);
+  }
+
+  function buildNav() {
+    const container = document.getElementById('navContainer');
+    container.innerHTML = '';
+    (NAV[currentUser.role] || []).forEach(([id, icon, label]) => {
+      const div = document.createElement('div');
+      div.className = 'nav-item';
+      div.id = 'nav-' + id;
+      div.innerHTML = `<span>${icon}</span><span>${label}</span>`;
+      div.onclick = () => navigateTo(id);
+      container.appendChild(div);
+    });
+  }
+
+  function setActiveNav(id) {
+    document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
+    const el = document.getElementById('nav-' + id);
+    if (el) el.classList.add('active');
+  }
+
+  async function navigateTo(page) {
+    currentPage = page;
+    setActiveNav(page);
+    const content = document.getElementById('pageContent');
+    content.innerHTML = '<div class="empty-state"><span class="spinner" style="border-top-color:var(--accent-1); border-color:rgba(108,92,231,.25);"></span></div>';
+    if (window.innerWidth <= 900) closeSidebarMobile();
+    try {
+      const renderer = PAGE_RENDERERS[page];
+      if (renderer) await renderer(content);
+      else content.innerHTML = '<div class="empty-state">Page not found</div>';
+      applyBranding();
+      ensureBrandFooter();
+    } catch (e) {
+      content.innerHTML = '<div class="empty-state">Error loading page: ' + esc(e.message) + '</div>';
+    }
+  }
+
+  function categoryPills(activeCat, onClickFn) {
+    let html = `<div class="pill-row">`;
+    html += `<button class="pill ${activeCat === 'All' ? 'active' : ''}" onclick="${onClickFn}('All')">All</button>`;
+    categoriesCache.forEach(c => {
+      html += `<button class="pill ${activeCat === c.ID ? 'active' : ''}" onclick="${onClickFn}('${c.ID}')">${esc(c.Name)}</button>`;
+    });
+    html += `</div>`;
+    return html;
+  }
+
+  // ================= PAGE RENDERERS =================
+  const PAGE_RENDERERS = {};
+
+  // ---- DASHBOARD ----
+  const DASH_COLORS = [
+    ['#6C5CE7', '#9B8CFF'], ['#E91E8C', '#FF7BC0'], ['#F59E0B', '#FCD34D'], ['#16A34A', '#4ADE80'],
+    ['#2563EB', '#60A5FA'], ['#0EA5E9', '#38BDF8'], ['#F97316', '#FDBA74'], ['#9333EA', '#C084FC'],
+    ['#14B8A6', '#5EEAD4'], ['#EF4444', '#FCA5A5']
+  ];
+
+  // One colourful stat box. idx picks the colour; small = text value (e.g. portal status).
+  function dashCard(value, label, icon, idx, small) {
+    const [c1, c2] = DASH_COLORS[idx % DASH_COLORS.length];
+    return `
+      <div class="stat-card" style="background:linear-gradient(135deg,${c1},${c2}); border:none; color:#fff; position:relative; overflow:hidden; box-shadow:0 10px 24px ${c1}55;">
+        <div style="position:absolute; right:12px; top:8px; font-size:34px; opacity:.28;">${icon}</div>
+        <div class="num" style="color:#fff; -webkit-text-fill-color:#fff; background:none; ${small ? 'font-size:22px;' : ''}">${value}</div>
+        <div class="label" style="color:rgba(255,255,255,.92); font-weight:700;">${label}</div>
+      </div>`;
+  }
+
+  PAGE_RENDERERS.dashboard = async (content) => {
+    if (currentUser.role === 'team') {
+      const stats = await run('getTeamDashboardStats', currentUser.linkedId);
+      stats.categories = stats.categories || [];
+      const catCards = stats.categories.map((c, i) => dashCard(stats.categoryCounts[c.ID] || 0, esc(c.Name), '📁', i + 4)).join('');
+      content.innerHTML = `
+        <div class="page-title">📊 Dashboard — ${esc(stats.teamName || currentUser.displayName)}</div>
+        <div class="stats-grid">
+          ${dashCard(stats.studentCount, 'My Students', '🎓', 0)}
+          ${dashCard(stats.registrationCount, 'My Registrations', '📝', 1)}
+          ${dashCard(stats.totalPoints, 'Total Points', '⭐', 2)}
+          ${dashCard(stats.portalStatus === 'Open' ? '🔓 Open' : '🔒 Closed', 'Portal Status', stats.portalStatus === 'Open' ? '🔓' : '🔒', 3, true)}
+        </div>
+        ${catCards ? `<div class="stats-grid">${catCards}</div>` : ''}
+      `;
+      return;
+    }
+
+    const stats = await run('getDashboardStats');
+    stats.categories = stats.categories || [];
+    const catCards = stats.categories.map((c, i) => dashCard(stats.categoryCounts[c.ID] || 0, esc(c.Name), '📁', i + 5)).join('');
+    content.innerHTML = `
+      <div class="page-title">📊 Dashboard</div>
+      <div class="stats-grid">
+        ${dashCard(stats.studentCount, 'Students', '🎓', 0)}
+        ${dashCard(stats.teamCount, 'Teams', '👥', 1)}
+        ${dashCard(stats.competitionCount, 'Competitions', '🏆', 2)}
+        ${dashCard(stats.registrationCount, 'Registrations', '📝', 3)}
+        ${dashCard(stats.portalStatus === 'Open' ? '🔓 Open' : '🔒 Closed', 'Portal Status', stats.portalStatus === 'Open' ? '🔓' : '🔒', 4, true)}
+      </div>
+      <div class="stats-grid">${catCards}</div>
+    `;
+  };
+
+  // ---- TEAMS (admin) ----
+  PAGE_RENDERERS.teams = async (content) => {
+    const teams = (await run('getTeams')) || [];
+    let rows = teams.map(t => `
+      <tr>
+        <td>${esc(t.name)}</td>
+        <td>${esc(t.loginId)}</td>
+        <td>${t.studentCount}</td>
+        <td>${t.points}</td>
+        <td class="action-icons">
+          <button onclick="resetTeamPassword('${t.loginId}')" title="Reset Password">🔑</button>
+          <button onclick="deleteTeamConfirm('${t.loginId}')" title="Delete">🗑️</button>
+        </td>
+      </tr>`).join('');
+    content.innerHTML = `
+      <div class="page-title">👥 Teams</div>
+      <div class="card">
+        <h3 style="margin-top:0;">+ Add Team</h3>
+        <div class="form-grid">
+          <div class="field-group"><label>Team Name</label><input id="newTeamName" placeholder="Team name"></div>
+          <div class="field-group"><label>Login ID</label><input id="newTeamLoginId" placeholder="Unique login ID"></div>
+        </div>
+        <button class="btn btn-primary btn-block" onclick="addTeamSubmit()">+ Add Team</button>
+      </div>
+      <div class="card" style="border:1px dashed var(--accent-1); padding:8px 14px; margin-bottom:14px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+        <span style="font-weight:700; font-size:14px;">🔗 Merge Boys/Girls Teams</span>
+        <button class="btn btn-orange btn-sm" onclick="mergeGenderTeamsConfirm()">🔗 Merge Now</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Name</th><th>Login ID</th><th>Students</th><th>Points</th><th>Actions</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="5" style="text-align:center; padding:30px;">No teams yet</td></tr>'}</tbody>
+        </table>
+      </div>
+    `;
+  };
+  async function mergeGenderTeamsConfirm() {
+    if (!confirm('This will merge every Boys/Girls team pair into one login and delete the duplicate accounts. This cannot be undone. Continue?')) return;
+    try {
+      const res = await run('mergeGenderTeams');
+      if (res && res.success) {
+        if (!res.merges.length) {
+          showToast('No Boys/Girls team pairs found to merge');
+        } else {
+          showToast(`Merged ${res.merges.length} team pair(s): ${res.merges.map(m => m.mergedName).join(', ')}`);
+          navigateTo('teams');
+        }
+      } else {
+        showToast('Could not merge teams', true);
+      }
+    } catch (e) {
+      showToast('Error: ' + e.message, true);
+    }
+  }
+  async function addTeamSubmit() {
+    const name = document.getElementById('newTeamName').value.trim();
+    const loginId = document.getElementById('newTeamLoginId').value.trim();
+    if (!name || !loginId) return showToast('Please fill all fields', true);
+    const res = await run('addTeam', { name, loginId });
+    if (res.success) { showToast('Team added'); navigateTo('teams'); } else showToast(res.message, true);
+  }
+  async function deleteTeamConfirm(loginId) {
+    if (!confirm('Delete this team? This cannot be undone.')) return;
+    await run('deleteTeam', loginId);
+    showToast('Team deleted');
+    navigateTo('teams');
+  }
+  async function resetTeamPassword(loginId) {
+    const res = await run('adminResetPassword', loginId);
+    showToast(res.message);
+  }
+
+  // ---- COMPETITIONS ----
+  let compFilterCat = 'All';
+  let compFilterState = 'All';
+  let editingCompId = null;
+  let compsCache = [];
+
+  // card colour = progress of the competition (white = nothing done yet)
+  const COMP_STATE_STYLES = {
+    coded:     { bg: 'rgba(245,158,11,.16)', border: '#f59e0b', label: '🔤 Code letters assigned' },
+    judged:    { bg: 'rgba(37,99,235,.14)',  border: '#2563eb', label: '⚖️ Marks entered' },
+    published: { bg: 'rgba(22,163,74,.16)',  border: '#16a34a', label: '📢 Result published' }
+  };
+
+  PAGE_RENDERERS.competitions = async (content) => {
+    compsCache = (await run('getCompetitions', compFilterCat)) || [];
+    const isAdmin = currentUser.role === 'admin';
+
+    const cards = compsCache.filter(c => compFilterState === 'All' || c.State === compFilterState).map(c => {
+      const catName = (categoriesCache.find(cat => cat.ID === c.Category) || {}).Name || c.Category;
+      const typeBadge = typeBadgeHtml(c.Type);
+      const stState = COMP_STATE_STYLES[c.State];
+      const canOpenJudge = currentUser.role === 'admin' || currentUser.role === 'jury';
+      const cardStyle = (stState ? `background:${stState.bg}; border:2px solid ${stState.border};` : '') + (canOpenJudge ? ' cursor:pointer;' : '');
+      return `
+        <div class="comp-card" style="${cardStyle}" ${canOpenJudge ? `onclick="openCompInJudgePanel('${c.ID}')" title="Click to open in Judge Panel / Results"` : ''}>
+          <h4>${esc(c.Name)}</h4>
+          ${stState ? `<div style="margin:2px 0 6px; font-size:12px; font-weight:700; color:${stState.border};">${stState.label}</div>` : ''}
+          <div class="comp-badges">
+            <span class="badge-lavender">${esc(catName)}</span>
+            <span class="badge-lavender">${c.IsGroup === 'Yes' ? ('Group' + (c.GroupSize ? ' of ' + c.GroupSize : '')) : 'Individual'}</span>
+            ${c.TeamEntries === 'Yes' ? '<span class="badge-lavender">Team entries</span>' : ''}
+          </div>
+          <div class="comp-badges">${typeBadge}</div>
+          <div class="comp-meta">Max/Team: ${c.MaxPerTeam || '—'} &nbsp;|&nbsp; Regs: ${c.RegCount} &nbsp;|&nbsp; Results: ${c.ResultCount}</div>
+          <div class="comp-actions" onclick="event.stopPropagation()">
+            <button class="icon-btn icon-btn-view" title="View registrations" onclick="viewCompRegs('${c.ID}')">👁️</button>
+            ${isAdmin ? `<button class="icon-btn icon-btn-edit" title="Edit" onclick="editComp('${c.ID}')">✏️</button>` : ''}
+            ${isAdmin ? `<button class="icon-btn icon-btn-delete" title="Delete" onclick="deleteCompConfirm('${c.ID}')">🗑️</button>` : ''}
+          </div>
+        </div>`;
+    }).join('');
+
+    content.innerHTML = `
+      <div class="page-title">🏆 Competitions</div>
+      ${isAdmin ? `<button class="btn btn-primary" style="margin-bottom:16px;" onclick="openCompModal()">+ Add Competition</button>` : ''}
+      ${categoryPills(compFilterCat, 'filterComps')}
+      <div style="display:flex; gap:8px; flex-wrap:nowrap; overflow-x:auto; margin:0 0 16px; padding-bottom:4px;">
+        ${[['All', 'All', ''], ['none', 'Not started', '#cbd5e1'], ['coded', 'Code letters assigned', '#f59e0b'], ['judged', 'Marks entered', '#2563eb'], ['published', 'Result published', '#16a34a']].map(([key, label, dot]) => {
+          const count = key === 'All' ? compsCache.length : compsCache.filter(c => c.State === key).length;
+          return `<button class="pill ${compFilterState === key ? 'active' : ''}" style="white-space:nowrap; flex-shrink:0;" onclick="setCompState('${key}')">${dot ? `<span style="display:inline-block; width:10px; height:10px; border-radius:50%; background:${dot}; margin-right:6px;"></span>` : ''}${label} (${count})</button>`;
+        }).join('')}
+      </div>
+      <div class="comp-grid">
+        ${cards || `<div class="empty-state"><span class="emoji">🏆</span>No competitions in this category</div>`}
+      </div>
+    `;
+  };
+
+  // Clicking a competition card (admin / jury) opens the Judge Panel with that competition already selected.
+  let pendingJudgeCompId = null;
+  function openCompInJudgePanel(compId) {
+    pendingJudgeCompId = compId;
+    navigateTo('judgepanel');
+  }
+
+  function filterComps(cat) { compFilterCat = cat; navigateTo('competitions'); }
+  function setCompState(state) { compFilterState = state; navigateTo('competitions'); }
+
+  function openCompModal(prefill) {
+    const c = prefill || {};
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay';
+    overlay.id = 'compModalOverlay';
+    overlay.innerHTML = `
+      <div class="modal-box">
+        <h3>${editingCompId ? 'Edit Competition' : 'Add Competition'}</h3>
+        <div class="field-group">
+          <label>Competition Name</label>
+          <input id="cName" value="${esc(c.Name || '')}">
+        </div>
+        <div class="field-group">
+          <label>Category</label>
+          <select id="cCategory">${categoriesCache.map(cat => `<option value="${cat.ID}" ${c.Category === cat.ID ? 'selected' : ''}>${esc(cat.Name)}</option>`).join('')}</select>
+        </div>
+        <div class="field-group">
+          <label>Max Participants per Team</label>
+          <input id="cMaxPerTeam" type="number" min="0" value="${esc(c.MaxPerTeam || '')}" placeholder="e.g. 3">
+        </div>
+        <div class="field-group">
+          <label>Type</label>
+          <select id="cType">
+            <option value="Stage" ${c.Type === 'Stage' ? 'selected' : ''}>🎭 Stage</option>
+            <option value="Non-Stage" ${c.Type === 'Non-Stage' ? 'selected' : ''}>📝 Non-Stage</option>
+            <option value="Sports" ${c.Type === 'Sports' ? 'selected' : ''}>⚽ Sports</option>
+          </select>
+        </div>
+        <div class="field-group" style="display:flex; align-items:center; gap:10px;">
+          <input type="checkbox" id="cIsGroup" style="width:auto;" ${c.IsGroup === 'Yes' ? 'checked' : ''} onchange="toggleGroupSizeField()">
+          <label style="margin:0;" for="cIsGroup">Group Competition</label>
+        </div>
+        <div class="field-group" style="display:flex; align-items:center; gap:10px;">
+          <input type="checkbox" id="cTeamEntries" style="width:auto;" ${c.TeamEntries === 'Yes' ? 'checked' : ''}>
+          <label style="margin:0;" for="cTeamEntries">Team entries (Team 1 / Team 2, no student names)</label>
+        </div>
+        <div class="field-group ${c.IsGroup === 'Yes' ? '' : 'hidden'}" id="groupSizeField">
+          <label>Group Size</label>
+          <input id="cGroupSize" type="number" min="2" value="${esc(c.GroupSize || '')}" placeholder="e.g. 2">
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:10px;">
+          <button class="btn btn-outline" id="compCancelBtn">Cancel</button>
+          <button class="btn btn-primary" id="compSaveBtn">💾 Save</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+    document.getElementById('compCancelBtn').onclick = closeCompModal;
+    document.getElementById('compSaveBtn').onclick = addCompSubmit;
+    document.getElementById('cName').focus();
+  }
+
+  function toggleGroupSizeField() {
+    const checked = document.getElementById('cIsGroup').checked;
+    document.getElementById('groupSizeField').classList.toggle('hidden', !checked);
+  }
+
+  function closeCompModal() {
+    const overlay = document.getElementById('compModalOverlay');
+    if (overlay) overlay.remove();
+    editingCompId = null;
+  }
+
+  async function addCompSubmit() {
+    const comp = {
+      name: document.getElementById('cName').value.trim(),
+      category: document.getElementById('cCategory').value,
+      type: document.getElementById('cType').value,
+      isGroup: document.getElementById('cIsGroup').checked,
+      groupSize: document.getElementById('cGroupSize').value,
+      maxPerTeam: document.getElementById('cMaxPerTeam').value,
+      teamEntries: document.getElementById('cTeamEntries').checked,
+      status: 'Upcoming'
+    };
+    if (!comp.name) return showToast('Please enter a competition name', true);
+
+    const saveBtn = document.getElementById('compSaveBtn');
+    saveBtn.disabled = true;
+    saveBtn.innerHTML = '<span class="spinner"></span>';
+
+    let res;
+    if (editingCompId) {
+      comp.id = editingCompId;
+      res = await run('updateCompetition', comp);
+    } else {
+      res = await run('addCompetition', comp);
+    }
+
+    if (res.success) {
+      showToast(editingCompId ? 'Competition updated' : 'Competition added');
+      closeCompModal();
+      compFilterCat = 'All';
+      navigateTo('competitions');
+    } else {
+      saveBtn.disabled = false;
+      saveBtn.innerHTML = '💾 Save';
+      showToast(res.message || 'Could not save competition', true);
+    }
+  }
+
+  function editComp(id) {
+    const c = compsCache.find(x => x.ID === id);
+    if (!c) return;
+    editingCompId = id;
+    openCompModal(c);
+  }
+
+  async function viewCompRegs(compId) {
+    const regs = (await run('getRegistrations', compId)) || [];
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay';
+    overlay.innerHTML = `
+      <div class="modal-box">
+        <h3>👁️ Registrations (${regs.length})</h3>
+        ${regs.length ? `<div class="table-wrap"><table><thead><tr><th>Chest</th><th>Name</th><th>Team</th><th>Category</th></tr></thead>
+          <tbody>${regs.map(r => `<tr><td>${esc(r.chestNo)}</td><td>${esc(r.name)}</td><td>${esc(r.teamName)}</td><td>${esc(r.category)}</td></tr>`).join('')}</tbody></table></div>`
+          : '<p style="color:var(--text-muted);">No registrations yet</p>'}
+        <button class="btn btn-outline btn-block" style="margin-top:14px;" id="viewRegsCloseBtn">Close</button>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+    document.getElementById('viewRegsCloseBtn').onclick = () => overlay.remove();
+  }
+
+  async function deleteCompConfirm(id) {
+    if (!confirm('Delete this competition?')) return;
+    await run('deleteCompetition', id);
+    showToast('Deleted');
+    navigateTo('competitions');
+  }
+
+  // ---- ALL STUDENTS ----
+  let studentFilterCat = 'All';
+  function studentRowHtml(s, isAdmin) {
+    return `
+      <tr>
+        <td>${avatarHtml(s.name, s.photoUrl, 40)}</td>
+        <td>${esc(s.chestNo)}</td><td>${esc(s.name)}</td><td>${esc(s.category)}</td><td>${esc(s.teamName)}</td>
+        ${isAdmin ? `<td class="action-icons">
+          <button onclick="pickStudentPhoto('${s.chestNo}')" title="Upload photo">📷</button>
+          <button onclick="deleteStudentConfirm('${s.chestNo}')" title="Delete">🗑️</button>
+        </td>` : ''}
+      </tr>`;
+  }
+  PAGE_RENDERERS.allstudents = async (content) => {
+    const pageData = await run('getAllStudentsPageData', { category: studentFilterCat });
+    const students = (pageData && pageData.students) || [];
+    const teams = (pageData && pageData.teams) || [];
+    const isAdmin = currentUser.role === 'admin';
+    let rows = students.map(s => studentRowHtml(s, isAdmin)).join('');
+    content.innerHTML = `
+      <div class="page-title">👤 All Students (${students.length})</div>
+      ${isAdmin ? `
+      <div class="card">
+        <h3 style="margin-top:0;">+ Add Student</h3>
+        <div class="form-grid">
+          <div class="field-group"><label>Chest Number</label><input id="sChest"></div>
+          <div class="field-group"><label>Name</label><input id="sName"></div>
+          <div class="field-group"><label>Category</label>
+            <select id="sCategory">${categoriesCache.map(c => `<option value="${c.ID}">${esc(c.Name)}</option>`).join('')}</select>
+          </div>
+          <div class="field-group"><label>Team</label>
+            <select id="sTeam">${teams.map(t => `<option value="${t.loginId}">${esc(t.name)}</option>`).join('')}</select>
+          </div>
+          <div class="field-group"><label>Photo URL (optional — or use 📷 in the list after adding)</label><input id="sPhotoUrl" placeholder="https://..."></div>
+        </div>
+        <button class="btn btn-primary btn-block" onclick="addStudentSubmit()">+ Add Student</button>
+      </div>` : ''}
+      ${categoryPills(studentFilterCat, 'filterStudents')}
+      <div class="field-group"><input id="studentSearchBox" placeholder="🔍 Search by name, chest number, or team..." oninput="searchStudentsLive()"></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Photo</th><th>Chest</th><th>Name</th><th>Category</th><th>Team</th>${isAdmin ? '<th>Actions</th>' : ''}</tr></thead>
+          <tbody id="studentsTbody">${rows || '<tr><td colspan="6" style="text-align:center; padding:30px;">No students yet</td></tr>'}</tbody>
+        </table>
+      </div>
+    `;
+  };
+  function filterStudents(cat) { studentFilterCat = cat; navigateTo('allstudents'); }
+  async function searchStudentsLive() {
+    const q = document.getElementById('studentSearchBox').value;
+    const students = (await run('getStudents', { category: studentFilterCat, query: q })) || [];
+    const isAdmin = currentUser.role === 'admin';
+    document.getElementById('studentsTbody').innerHTML = students.map(s => studentRowHtml(s, isAdmin)).join('')
+      || '<tr><td colspan="6" style="text-align:center; padding:30px;">No matches</td></tr>';
+  }
+  async function addStudentSubmit() {
+    const student = {
+      chestNo: document.getElementById('sChest').value.trim(),
+      name: document.getElementById('sName').value.trim(),
+      category: document.getElementById('sCategory').value,
+      teamId: document.getElementById('sTeam').value,
+      photoUrl: document.getElementById('sPhotoUrl').value.trim()
+    };
+    if (!student.chestNo || !student.name) return showToast('Please fill all fields', true);
+    const res = await run('addStudent', student);
+    if (res.success) {
+      showToast('Student added');
+      studentFilterCat = 'All';
+      navigateTo('allstudents');
+    } else showToast(res.message, true);
+  }
+  async function deleteStudentConfirm(chestNo) {
+    if (!confirm('Delete this student?')) return;
+    await run('deleteStudent', chestNo);
+    showToast('Deleted');
+    navigateTo('allstudents');
+  }
+
+  // ---- CATEGORIES (admin) ----
+  PAGE_RENDERERS.categories = async (content) => {
+    const cats = (await run('getCategories')) || [];
+    let rows = cats.map(c => `
+      <tr>
+        <td><code>${esc(c.ID)}</code></td>
+        <td><input value="${esc(c.Name)}" onchange="updateCatName('${c.ID}', this.value, ${c.Order})"></td>
+        <td>${c.Order}</td>
+        <td class="action-icons"><button onclick="deleteCatConfirm('${c.ID}')">🗑️</button></td>
+      </tr>`).join('');
+    content.innerHTML = `
+      <div class="page-title">📁 Categories</div>
+      <div class="card" style="border:1px dashed var(--accent-1);">
+        ⚠️ Categories can only be deleted when they have zero students AND zero competitions.
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0;">+ Add Category</h3>
+        <div class="form-grid">
+          <div class="field-group"><label>ID</label><input id="catId" placeholder="e.g. subjunior"></div>
+          <div class="field-group"><label>Name</label><input id="catName" placeholder="e.g. Sub Junior"></div>
+          <div class="field-group"><label>Order</label><input id="catOrder" type="number" value="1"></div>
+        </div>
+        <button class="btn btn-primary btn-block" onclick="addCatSubmit()">+ Add Category</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>ID</th><th>Name (editable)</th><th>Order</th><th>Actions</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    `;
+  };
+  async function addCatSubmit() {
+    const id = document.getElementById('catId').value.trim();
+    const name = document.getElementById('catName').value.trim();
+    const order = document.getElementById('catOrder').value;
+    if (!id || !name) return showToast('Please fill all fields', true);
+    await run('addCategory', { id, name, order });
+    showToast('Category added');
+    categoriesCache = (await run('getCategories')) || [];
+    navigateTo('categories');
+  }
+  async function updateCatName(id, name, order) {
+    await run('updateCategory', { id, name, order });
+    showToast('Category updated');
+    categoriesCache = (await run('getCategories')) || [];
+  }
+  async function deleteCatConfirm(id) {
+    if (!confirm('Delete this category?')) return;
+    const res = await run('deleteCategory', id);
+    if (res.success) { showToast('Deleted'); categoriesCache = (await run('getCategories')) || []; navigateTo('categories'); }
+    else showToast(res.message, true);
+  }
+
+  // ---- ATTENDANCE & CODES ----
+  let attComps = [];
+  PAGE_RENDERERS.attendance = async (content) => {
+    attComps = (await run('getCompetitions')) || [];
+    content.innerHTML = `
+      <div class="page-title">📋 Attendance & Code Letters</div>
+      <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end; margin-bottom:16px;">
+        <div class="field-group" style="flex:1 1 160px; min-width:140px; margin:0;">
+          <label>Search</label>
+          <input id="attSearch" placeholder="🔍 Competition name…" oninput="filterAttComps()" autocomplete="off">
+        </div>
+        <div class="field-group" style="flex:1 1 140px; min-width:130px; margin:0;">
+          <label>Category</label>
+          <select id="attCat" onchange="filterAttComps()">
+            <option value="All">All Categories</option>
+            ${categoriesCache.map(c => `<option value="${esc(c.ID)}">${esc(c.Name)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field-group" style="flex:1 1 130px; min-width:120px; margin:0;">
+          <label>Type</label>
+          <select id="attType" onchange="filterAttComps()">
+            <option value="All">All Types</option>
+            <option value="Stage">🎭 Stage</option>
+            <option value="Non-Stage">📝 Non-Stage</option>
+            <option value="Sports">⚽ Sports</option>
+          </select>
+        </div>
+        <div class="field-group" style="flex:2 1 240px; min-width:200px; margin:0;">
+          <label>Competition <span id="attCompCount" style="font-weight:400;"></span></label>
+          <select id="attCompSelect" onchange="loadAttendance()"></select>
+        </div>
+      </div>
+      <div id="attendanceArea"></div>
+    `;
+    filterAttComps();
+  };
+
+  function filterAttComps() {
+    const q = document.getElementById('attSearch').value.trim().toLowerCase();
+    const cat = document.getElementById('attCat').value;
+    const type = document.getElementById('attType').value;
+    const select = document.getElementById('attCompSelect');
+    const previous = select.value;
+
+    const list = attComps.filter(c => {
+      if (q && String(c.Name).toLowerCase().indexOf(q) === -1) return false;
+      if (cat !== 'All' && c.Category !== cat) return false;
+      if (type !== 'All') {
+        const t = (c.Type === 'Stage' || c.Type === 'Sports') ? c.Type : 'Non-Stage';
+        if (t !== type) return false;
+      }
+      return true;
+    });
+
+    select.innerHTML = '<option value="">-- Choose a competition --</option>' + list.map(c => {
+      const catName = (categoriesCache.find(x => x.ID === c.Category) || {}).Name || c.Category;
+      return `<option value="${esc(c.ID)}">${esc(c.Name)} (${esc(catName)})</option>`;
+    }).join('');
+    document.getElementById('attCompCount').textContent = '— ' + list.length + ' found';
+
+    if (previous && list.some(c => c.ID === previous)) {
+      select.value = previous;
+    } else {
+      select.value = '';
+      document.getElementById('attendanceArea').innerHTML = '';
+    }
+  }
+  async function loadAttendance() {
+    const compId = document.getElementById('attCompSelect').value;
+    const area = document.getElementById('attendanceArea');
+    if (!compId) { area.innerHTML = ''; return; }
+    const list = (await run('getAttendanceForCompetition', compId)) || [];
+    const general = list.length > 0 && !!list[0].general;
+    const rowsHtml = list.map(a => {
+      const teamCell = a.entryLabel ? `${esc(a.teamName)} — <b>${esc(a.entryLabel)}</b>` : esc(a.teamName);
+      const leading = general
+        ? `<td><b>${teamCell}</b></td>`
+        : `<td>${esc(a.chestNo)}</td>
+              <td>${esc(a.name)}${(a.members || []).slice().sort((x, y) => (y.role === 'Narrator') - (x.role === 'Narrator')).map(m => `<div style="font-size:12px; color:var(--text-muted);">${m.role ? esc(m.role) + ': ' : ''}<b>${esc(m.name)}</b></div>`).join('')}</td>
+              <td>${teamCell}</td>`;
+      return `
+            <tr>
+              ${leading}
+              <td><input type="text" style="width:80px;" value="${esc(a.codeLetter)}" onchange="saveAttendance('${compId}','${a.chestNo}',this)"></td>
+              <td><input type="checkbox" ${a.present === 'Yes' ? 'checked' : ''} onchange="togglePresent('${compId}','${a.chestNo}',this)"></td>
+            </tr>`;
+    }).join('');
+    area.innerHTML = `
+      <button class="btn btn-orange" style="margin-bottom:14px;" onclick="autoAssign('${compId}')">🎲 Auto-assign Code Letters</button>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>${general ? '<th>Team</th>' : '<th>Chest</th><th>Name</th><th>Team</th>'}<th>Code Letter</th><th>Present</th></tr></thead>
+          <tbody>${rowsHtml || `<tr><td colspan="${general ? 3 : 5}" style="text-align:center; padding:30px;">No registrations for this competition</td></tr>`}</tbody>
+        </table>
+      </div>
+    `;
+  }
+  async function saveAttendance(compId, chestNo, input) {
+    const row = input.closest('tr');
+    const present = row.querySelector('input[type=checkbox]').checked ? 'Yes' : 'No';
+    await run('markAttendance', compId, chestNo, present, input.value);
+    showToast('Saved');
+  }
+  async function togglePresent(compId, chestNo, checkbox) {
+    const row = checkbox.closest('tr');
+    const code = row.querySelector('input[type=text]').value;
+    await run('markAttendance', compId, chestNo, checkbox.checked ? 'Yes' : 'No', code);
+    showToast('Saved');
+  }
+  async function autoAssign(compId) {
+    await run('autoAssignCodeLetters', compId);
+    showToast('Code letters assigned');
+    loadAttendance();
+  }
+
+  // ---- JUDGE PANEL / RESULTS ----
+  PAGE_RENDERERS.judgepanel = async (content) => {
+    const comps = (await run('getCompetitions')) || [];
+    const isAdmin = currentUser.role === 'admin';
+    content.innerHTML = `
+      <div class="page-title">⚖️ Judge Panel / Results <span style="font-size:11px; font-weight:500; color:var(--text-muted);">· build J2</span></div>
+      ${isAdmin ? `
+      <div class="card" style="border:1px dashed var(--accent-1); padding:8px 14px; margin-bottom:14px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+        <span style="font-weight:700; font-size:14px;">🔄 Recalculate All Result Points</span>
+        <button class="btn btn-outline btn-sm" onclick="recalculatePointsConfirm()">🔄 Recalculate Now</button>
+      </div>` : ''}
+      <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end; margin-bottom:16px;">
+        <div class="field-group" style="flex:1 1 160px; min-width:140px; margin:0;">
+          <label>Search</label>
+          <input id="jpSearch" placeholder="🔍 Competition name…" oninput="filterJudgeComps()" autocomplete="off">
+        </div>
+        <div class="field-group" style="flex:1 1 140px; min-width:130px; margin:0;">
+          <label>Category</label>
+          <select id="jpCat" onchange="filterJudgeComps()">
+            <option value="All">All Categories</option>
+            ${categoriesCache.map(c => `<option value="${esc(c.ID)}">${esc(c.Name)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field-group" style="flex:1 1 130px; min-width:120px; margin:0;">
+          <label>Type</label>
+          <select id="jpType" onchange="filterJudgeComps()">
+            <option value="All">All Types</option>
+            <option value="Stage">🎭 Stage</option>
+            <option value="Non-Stage">📝 Non-Stage</option>
+            <option value="Sports">⚽ Sports</option>
+          </select>
+        </div>
+        <div class="field-group" style="flex:2 1 240px; min-width:200px; margin:0;">
+          <label>Competition <span id="jpCompCount" style="font-weight:400;"></span></label>
+          <select id="jpCompSelect" onchange="loadJudgePanel()"></select>
+        </div>
+      </div>
+      <div id="judgeArea"></div>
+    `;
+    jpComps = comps;
+    filterJudgeComps();
+    if (pendingJudgeCompId) {
+      const select = document.getElementById('jpCompSelect');
+      if (jpComps.some(c => c.ID === pendingJudgeCompId)) {
+        select.value = pendingJudgeCompId;
+        loadJudgePanel();
+      }
+      pendingJudgeCompId = null;
+    }
+  };
+
+  let jpComps = [];
+  function filterJudgeComps() {
+    const q = document.getElementById('jpSearch').value.trim().toLowerCase();
+    const cat = document.getElementById('jpCat').value;
+    const type = document.getElementById('jpType').value;
+    const select = document.getElementById('jpCompSelect');
+    const previous = select.value;
+
+    const list = jpComps.filter(c => {
+      if (q && String(c.Name).toLowerCase().indexOf(q) === -1) return false;
+      if (cat !== 'All' && c.Category !== cat) return false;
+      if (type !== 'All') {
+        const t = (c.Type === 'Stage' || c.Type === 'Sports') ? c.Type : 'Non-Stage';
+        if (t !== type) return false;
+      }
+      return true;
+    });
+
+    select.innerHTML = '<option value="">-- Choose a competition --</option>' + list.map(c => {
+      const catName = (categoriesCache.find(x => x.ID === c.Category) || {}).Name || c.Category;
+      return `<option value="${esc(c.ID)}" data-category="${esc(c.Category)}">${esc(c.Name)} (${esc(catName)})</option>`;
+    }).join('');
+    document.getElementById('jpCompCount').textContent = '— ' + list.length + ' found';
+
+    if (previous && list.some(c => c.ID === previous)) {
+      select.value = previous;
+    } else {
+      select.value = '';
+      document.getElementById('judgeArea').innerHTML = '';
+    }
+  }
+  function isGeneralCategoryClient(categoryId) {
+    const cat = categoriesCache.find(c => c.ID === categoryId);
+    const text = ((categoryId || '') + ' ' + (cat ? cat.Name : '')).toLowerCase();
+    return text.indexOf('general') !== -1;
+  }
+
+  async function loadJudgePanel() {
+    const compSelect = document.getElementById('jpCompSelect');
+    const compId = compSelect.value;
+    const area = document.getElementById('judgeArea');
+    if (!compId) { area.innerHTML = ''; return; }
+    const list = (await run('getJudgePanelData', compId)) || [];
+    const isGeneral = list.length > 0 ? !!list[0].isTeamLevel : isGeneralCategoryClient(compSelect.selectedOptions[0] ? compSelect.selectedOptions[0].dataset.category : '');
+    const isAdmin = currentUser.role === 'admin';
+    area.innerHTML = `
+      <div class="table-wrap">
+        <table>
+          <thead><tr>${isGeneral ? '<th>Team</th>' : (isAdmin ? '<th>Code</th><th>Chest</th><th>Candidate</th><th>Team</th>' : '<th>Code</th>')}<th>Position</th><th>Grade</th><th>Status</th></tr></thead>
+          <tbody>${list.map(r => {
+            const readOnly = r.locked && !isAdmin;
+            const rowKey = r.isTeamLevel ? `data-team="${esc(r.teamLoginId)}"` : `data-chest="${esc(r.chestNo)}"`;
+            return `
+            <tr ${rowKey}>
+              ${isGeneral
+                ? `<td>${esc(r.teamName)}</td>`
+                : (isAdmin
+                    ? `<td><b>${esc(r.codeLetter)}</b></td><td>${r.isEntry ? '—' : esc(r.chestNo)}</td>
+                       <td>${r.isEntry
+                         ? (r.members || []).slice().sort((x, y) => (y.role === 'Narrator') - (x.role === 'Narrator')).map(m => `<div>${m.role ? `<span style="font-size:12px; color:var(--text-muted);">${esc(m.role)}:</span> ` : ''}<b>${esc(m.name)}</b></div>`).join('') || '—'
+                         : `<b>${esc(r.name)}</b>`}</td>
+                       <td>${esc(r.teamName)}${r.isEntry ? ' — ' + esc(r.name) : ''}</td>`
+                    : `<td><b>${esc(r.codeLetter)}</b></td>`)}
+              <td>
+                ${readOnly
+                  ? `<b>${r.position ? (r.position == 1 ? '1st' : r.position == 2 ? '2nd' : '3rd') : '—'}</b>`
+                  : `<select class="jpPositionSelect">
+                      <option value="">--</option>
+                      <option value="1" ${r.position == 1 ? 'selected' : ''}>1st</option>
+                      <option value="2" ${r.position == 2 ? 'selected' : ''}>2nd</option>
+                      <option value="3" ${r.position == 3 ? 'selected' : ''}>3rd</option>
+                    </select>`}
+              </td>
+              <td>
+                ${readOnly
+                  ? `<b>${esc(r.grade) || '—'}</b>`
+                  : `<select class="jpGradeSelect">
+                      <option value="">--</option>
+                      <option value="A" ${r.grade === 'A' ? 'selected' : ''}>A</option>
+                      <option value="B" ${r.grade === 'B' ? 'selected' : ''}>B</option>
+                      <option value="C" ${r.grade === 'C' ? 'selected' : ''}>C</option>
+                    </select>`}
+              </td>
+              <td>
+                ${r.locked
+                  ? (isAdmin
+                      ? `🔒 <button class="btn btn-outline btn-sm" onclick="approveEditConfirm('${compId}','${r.isTeamLevel ? '' : r.chestNo}','${r.isTeamLevel ? r.teamLoginId : ''}')">🔓 Approve Edit</button>`
+                      : `<span style="color:var(--text-muted);">🔒 Locked</span>`)
+                  : (r.position || r.grade ? '<span style="color:var(--text-muted);">🔓 Editable</span>' : '')}
+                ${(r.position || r.grade)
+                  ? (r.published
+                      ? '<div><span class="badge badge-open" style="margin-top:4px; display:inline-block;">📢 Published</span></div>'
+                      : '<div><span class="badge badge-closed" style="margin-top:4px; display:inline-block;">⏳ Not Published</span></div>')
+                  : ''}
+              </td>
+            </tr>`;
+          }).join('') || `<tr><td colspan="${isGeneral ? 4 : (isAdmin ? 7 : 4)}" style="text-align:center; padding:30px;">${isGeneral ? 'No teams found' : 'No present participants yet — mark attendance first'}</td></tr>`}</tbody>
+        </table>
+      </div>
+      <div style="display:flex; gap:10px; flex-wrap:wrap; margin-top:16px;">
+        ${list.some(r => !(r.locked && !isAdmin)) ? `<button class="btn btn-primary" id="jpSubmitAllBtn" onclick="submitAllJudgeResults('${compId}', ${isGeneral})">✅ Submit All</button>` : ''}
+        ${isAdmin && list.some(r => (r.position || r.grade) && !r.published) ? `<button class="btn btn-green" id="jpPublishBtn" onclick="publishResultsConfirm('${compId}')">📢 Publish Results</button>` : ''}
+      </div>
+    `;
+  }
+  async function submitAllJudgeResults(compId, isGeneral) {
+    // General programmes are judged per TEAM (rows have data-team); others per student/entry (data-chest)
+    const rows = document.querySelectorAll(isGeneral ? '#judgeArea tr[data-team]' : '#judgeArea tr[data-chest]');
+    const entries = [];
+    rows.forEach(row => {
+      const posSelect = row.querySelector('.jpPositionSelect');
+      const gradeSelect = row.querySelector('.jpGradeSelect');
+      if (!posSelect && !gradeSelect) return;
+      const position = posSelect ? posSelect.value : '';
+      const grade = gradeSelect ? gradeSelect.value : '';
+      if (!position && !grade) return;
+      entries.push(isGeneral
+        ? { teamLoginId: row.dataset.team, position: position, grade: grade }
+        : { chestNo: row.dataset.chest, position: position, grade: grade });
+    });
+
+    if (!entries.length) return showToast(isGeneral ? 'Mark at least one team\'s position or grade first' : 'Mark at least one student\'s position or grade first', true);
+
+    const btn = document.getElementById('jpSubmitAllBtn');
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span> Submitting…';
+
+    try {
+      const res = await run(isGeneral ? 'submitTeamResultsBulk' : 'submitResultsBulk', compId, entries, currentUser.username);
+      if (res && res.success) {
+        let msg = `Submitted and locked ${res.saved} result(s)`;
+        if (res.skippedLocked) msg += ` — ${res.skippedLocked} already locked and skipped`;
+        showToast(msg);
+      } else {
+        showToast('Could not submit results', true);
+      }
+    } catch (e) {
+      showToast('Error: ' + e.message, true);
+    }
+    loadJudgePanel();
+  }
+
+  async function approveEditConfirm(compId, chestNo, teamLoginId) {
+    const res = await run('approveResultEdit', compId, chestNo, currentUser.username, teamLoginId || '');
+    if (res && res.success) {
+      showToast('Edit approved — jury can now change this result once');
+      loadJudgePanel();
+    } else {
+      showToast((res && res.message) || 'Could not approve edit', true);
+    }
+  }
+
+  async function publishResultsConfirm(compId) {
+    if (!confirm('Publish all judged results for this competition to the Scoreboard? This will make them visible in rankings, Top Students, and the podium.')) return;
+    const btn = document.getElementById('jpPublishBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Publishing…'; }
+    try {
+      const res = await run('publishCompetitionResults', compId, currentUser.username);
+      if (res && res.success) {
+        showToast(`Published ${res.published} result(s) to the Scoreboard`);
+        loadJudgePanel();
+      } else {
+        showToast((res && res.message) || 'Could not publish results', true);
+        if (btn) { btn.disabled = false; btn.textContent = '📢 Publish Results'; }
+      }
+    } catch (e) {
+      showToast('Error: ' + e.message, true);
+      if (btn) { btn.disabled = false; btn.textContent = '📢 Publish Results'; }
+    }
+  }
+
+  async function recalculatePointsConfirm() {
+    if (!confirm('Recalculate points for every existing result using the current point tables? This cannot be undone.')) return;
+    try {
+      const res = await run('recalculateAllResultPoints');
+      if (res && res.success) {
+        showToast(`Checked ${res.totalResults} result(s), updated ${res.updated} with new points`);
+      } else {
+        showToast('Could not recalculate points', true);
+      }
+    } catch (e) {
+      showToast('Error: ' + e.message, true);
+    }
+  }
+
+  // ---- SCOREBOARD ----
+  function renderRankBoard(board) {
+    if (!board.length) {
+      return `<div class="empty-state"><span class="emoji">🏆</span>No scores yet</div>`;
+    }
+    const medals = ['🥇', '🥈', '🥉'];
+    return `
+      <div class="rank-board">
+        ${board.map((t, i) => `
+          <div class="rank-card ${i < 3 ? 'rank-' + (i + 1) : ''}">
+            <div class="rank-left">
+              <div class="rank-medal">${medals[i] || ''}</div>
+              <div class="rank-number">${i + 1}</div>
+              <div class="rank-team-name">${esc(t.teamName)}</div>
+            </div>
+            <div class="rank-points">
+              <span class="rank-points-label">Points</span>
+              ${t.total}
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    `;
+  }
+
+  PAGE_RENDERERS.scoreboard = async (content) => {
+    const board = (await run('getScoreboard')) || [];
+    content.innerHTML = `
+      <div class="confetti-container" id="scoreboardConfetti"></div>
+      <div class="page-title">🥇 Scoreboard</div>
+      <div class="banner">🏆 Overall Rankings 🏆</div>
+      ${renderRankBoard(board)}
+      <div id="latestResultArea"></div>
+    `;
+    startConfetti('scoreboardConfetti');
+    startBalloons('scoreboardConfetti');
+    renderLatestResultPodium('latestResultArea');
+  };
+
+  // ---- TOP STUDENTS ----
+  let topStudCat = null;
+  function renderTopStudentsSection(data) {
+    function tbl(title, icon, rows) {
+      rows = rows || [];
+      return `<div class="card"><h3 style="margin-top:0;">${icon} ${title}</h3>
+        ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>#</th><th>Name</th><th>Team</th><th>Points</th></tr></thead>
+        <tbody>${rows.map((r, i) => `<tr><td>${i + 1}</td><td><div style="display:flex; align-items:center; gap:10px;">${avatarHtml(r.name, r.photoUrl, 36)}<span>${esc(r.name)}</span></div></td><td>${esc(r.teamName)}</td><td>${r.points}</td></tr>`).join('')}</tbody></table></div>`
+        : '<p style="color:var(--text-muted);">No results yet</p>'}</div>`;
+    }
+    return tbl('Overall Top 15', '🏆', data.overall) + tbl('Stage (Sargha Prathiba)', '🎭', data.stage) + tbl('Non-Stage (Kala Prathiba)', '📝', data.nonStage) + tbl('Sports', '⚽', data.sports);
+  }
+
+  PAGE_RENDERERS.topstudents = async (content) => {
+    if (!topStudCat && categoriesCache[0]) topStudCat = categoriesCache[0].ID;
+    const data = await run('getTopStudents', topStudCat);
+    content.innerHTML = `
+      <div class="page-title">🌟 Top Students</div>
+      <div class="pill-row">${categoriesCache.map(c => `<button class="pill ${topStudCat === c.ID ? 'active' : ''}" onclick="setTopStudCat('${c.ID}')">${esc(c.Name)}</button>`).join('')}</div>
+      ${renderTopStudentsSection(data)}
+    `;
+  };
+  function setTopStudCat(id) { topStudCat = id; navigateTo('topstudents'); }
+
+  // ---- INDIVIDUAL MARK LIST (all roles) ----
+  let individualMarksCat = 'All';
+  PAGE_RENDERERS.individualmarks = async (content) => {
+    const list = (await run('getIndividualMarkList', individualMarksCat)) || [];
+    content.innerHTML = `
+      <div class="page-title">📋 Individual Mark List</div>
+      ${categoryPills(individualMarksCat, 'setIndividualMarksCat')}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>#</th><th>Chest No</th><th>Name</th><th>Team</th><th>Category</th><th>Points</th></tr></thead>
+          <tbody>${list.map((s, i) => `
+            <tr style="cursor:pointer;" title="Click to see all results" onclick="openStudentResults('${esc(s.chestNo)}')">
+              <td>${i + 1}</td>
+              <td>${esc(s.chestNo)}</td>
+              <td><div style="display:flex; align-items:center; gap:10px;">${avatarHtml(s.name, s.photoUrl, 36)}<b>${esc(s.name)}</b></div></td>
+              <td>${esc(s.teamName)}</td>
+              <td>${esc(s.category)}</td>
+              <td><b>${s.points}</b></td>
+            </tr>`).join('') || '<tr><td colspan="6" style="text-align:center; padding:30px;">No students found</td></tr>'}</tbody>
+        </table>
+      </div>
+    `;
+  };
+  // Popup with ALL results of one student; clicking outside the box closes it.
+  async function openStudentResults(chestNo) {
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay';
+    overlay.innerHTML = `<div class="modal-box"><div class="empty-state"><span class="spinner" style="border-top-color:var(--accent-1); border-color:rgba(108,92,231,.25);"></span></div></div>`;
+    overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
+    document.body.appendChild(overlay);
+    const box = overlay.querySelector('.modal-box');
+    try {
+      const d = await run('getStudentResults', chestNo);
+      if (!d || !d.found) { box.innerHTML = '<div class="empty-state">Student not found</div>'; return; }
+      const posLabel = { '1': '🥇 1st', '2': '🥈 2nd', '3': '🥉 3rd' };
+      const rows = d.results.map(r => `
+        <tr>
+          <td>${esc(r.competitionName)}${r.entry ? ` <span style="color:var(--text-muted); font-size:12px;">(${esc(r.entry)})</span>` : ''}${r.role ? `<div style="font-size:12px; color:var(--text-muted);">${esc(r.role)}</div>` : ''}</td>
+          <td>${posLabel[String(r.position)] || '—'}</td>
+          <td>${esc(r.grade) || '—'}</td>
+          <td><b>${r.points}</b></td>
+        </tr>`).join('');
+      box.innerHTML = `
+        <div style="display:flex; align-items:center; gap:14px; margin-bottom:14px;">
+          ${avatarHtml(d.name, d.photoUrl, 56)}
+          <div>
+            <h3 style="margin:0;">${esc(d.name)}</h3>
+            <div style="color:var(--text-muted); font-size:13px;">Chest ${esc(d.chestNo)} · ${esc(d.teamName)}</div>
+          </div>
+        </div>
+        ${d.results.length ? `<div class="table-wrap"><table>
+          <thead><tr><th>Competition</th><th>Position</th><th>Grade</th><th>Points</th></tr></thead>
+          <tbody>${rows}</tbody>
+          <tfoot><tr><td colspan="3" style="text-align:right;"><b>Total</b></td><td><b>${d.total}</b></td></tr></tfoot>
+        </table></div>` : '<p style="color:var(--text-muted);">No published results yet</p>'}
+      `;
+    } catch (e) {
+      box.innerHTML = '<div class="empty-state">Could not load results</div>';
+    }
+  }
+
+  function setIndividualMarksCat(cat) { individualMarksCat = cat; navigateTo('individualmarks'); }
+
+  // ---- BONUS / MINUS POINTS (admin) ----
+  PAGE_RENDERERS.bonusminus = async (content) => {
+    const [teams, entries] = await Promise.all([
+      run('getTeams').then(r => r || []),
+      run('getBonusMinus').then(r => r || [])
+    ]);
+    content.innerHTML = `
+      <div class="page-title">💰 Bonus / Minus Points</div>
+      <div class="card">
+        <div class="form-grid">
+          <div class="field-group"><label>Team</label>
+            <select id="bmTeam"><option value="">--Select Team--</option>${teams.map(t => `<option value="${t.loginId}">${esc(t.name)}</option>`).join('')}</select>
+          </div>
+          <div class="field-group"><label>Points</label><input id="bmPoints" type="number" value="0"></div>
+          <div class="field-group"><label>Reason</label><input id="bmReason" placeholder="Reason for bonus/minus"></div>
+          <div class="field-group"><label>Type</label><select id="bmType"><option value="Bonus">➕ Bonus</option><option value="Minus">➖ Minus</option></select></div>
+        </div>
+        <button class="btn btn-green" onclick="addBonusSubmit()">Add Entry</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Team</th><th>Points</th><th>Reason</th></tr></thead>
+          <tbody>${entries.map(e => `<tr><td>${esc(e.teamName)}</td><td>${e.points}</td><td>${esc(e.reason)}</td></tr>`).join('') || '<tr><td colspan="3" style="text-align:center; padding:30px;">No entries yet</td></tr>'}</tbody>
+        </table>
+      </div>
+    `;
+  };
+  async function addBonusSubmit() {
+    const teamId = document.getElementById('bmTeam').value;
+    const points = document.getElementById('bmPoints').value;
+    const reason = document.getElementById('bmReason').value;
+    const type = document.getElementById('bmType').value;
+    if (!teamId || !reason) return showToast('Please fill all fields', true);
+    await run('addBonusMinus', { teamId, points, reason, type }, currentUser.username);
+    showToast('Entry added');
+    navigateTo('bonusminus');
+  }
+
+  // ---- SEARCH ----
+  PAGE_RENDERERS.search = async (content) => {
+    content.innerHTML = `
+      <div class="page-title">🔍 Universal Search</div>
+      <input id="univSearchBox" placeholder="🔍 Search students, teams, competitions..." oninput="doUnivSearch()">
+      <div id="univSearchResults" style="margin-top:20px;"></div>
+    `;
+  };
+  async function doUnivSearch() {
+    const q = document.getElementById('univSearchBox').value;
+    const results = document.getElementById('univSearchResults');
+    if (!q) { results.innerHTML = ''; return; }
+    const res = await run('universalSearch', q);
+    res.students = res.students || [];
+    res.teams = res.teams || [];
+    res.competitions = res.competitions || [];
+    results.innerHTML = `
+      <div class="card"><h3 style="margin-top:0;">Students (${res.students.length})</h3>
+        ${res.students.map(s => `<div>${esc(s.chestNo)} — ${esc(s.name)} (${esc(s.teamName)})</div>`).join('') || '<p style="color:var(--text-muted);">None</p>'}</div>
+      <div class="card"><h3 style="margin-top:0;">Teams (${res.teams.length})</h3>
+        ${res.teams.map(t => `<div>${esc(t.name)} — ${t.points} pts</div>`).join('') || '<p style="color:var(--text-muted);">None</p>'}</div>
+      <div class="card"><h3 style="margin-top:0;">Competitions (${res.competitions.length})</h3>
+        ${res.competitions.map(c => `<div>${esc(c.Name)}</div>`).join('') || '<p style="color:var(--text-muted);">None</p>'}</div>
+    `;
+  }
+
+  // ---- PDF DOWNLOADS (admin) ----
+  PAGE_RENDERERS.pdfdownloads = async (content) => {
+    content.innerHTML = `
+      <div class="page-title">📄 PDF Downloads</div>
+      <div class="card">
+        <h3 style="margin-top:0;">👥 Team Students</h3>
+        <button class="btn btn-primary btn-block" onclick="downloadTeamsPdf()">All Teams PDF</button>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0;">🥇 Scoreboard</h3>
+        <button class="btn btn-primary btn-block" onclick="downloadScoreboardPdf()">Download Scoreboard</button>
+      </div>
+      <div id="pdfLinkArea"></div>
+    `;
+  };
+  async function downloadTeamsPdf() {
+    showToast('Generating PDF…');
+    const url = await run('generateAllTeamsPDF');
+    document.getElementById('pdfLinkArea').innerHTML = `<a href="${url}" target="_blank" class="btn btn-green">Open PDF</a>`;
+  }
+  async function downloadScoreboardPdf() {
+    showToast('Generating PDF…');
+    const url = await run('generateScoreboardPDF');
+    document.getElementById('pdfLinkArea').innerHTML = `<a href="${url}" target="_blank" class="btn btn-green">Open PDF</a>`;
+  }
+
+  // ---- CHEST CARDS (admin) ----
+  let chestCardCat = 'All';
+  let chestCardTeam = 'All';
+
+  PAGE_RENDERERS.chestcards = async (content) => {
+    const pageData = await run('getChestCardsPageData', { category: chestCardCat, teamId: chestCardTeam });
+    const cards = (pageData && pageData.cards) || [];
+    const teams = (pageData && pageData.teams) || [];
+    const settings = settingsCache || {};
+
+    const cardHtml = cards.map(s => `
+      <div class="chest-card">
+        <div class="chest-card-banner">
+          <div class="chest-card-org">${esc(settings.orgName || '')}</div>
+          <div class="chest-card-event">${esc(settings.eventName || '')}</div>
+        </div>
+        <div class="chest-card-body">
+          <div class="chest-card-number">${esc(s.chestNo)}</div>
+          <div class="chest-card-name">${esc(s.name)}</div>
+          <div class="chest-card-team">${esc(s.teamName)}</div>
+        </div>
+      </div>`).join('');
+
+    content.innerHTML = `
+      <div class="page-title">🎫 Chest Cards</div>
+      <div class="card">
+        <div class="form-grid">
+          <div class="field-group"><label>Team</label>
+            <select id="ccTeamFilter" onchange="filterChestCards()">
+              <option value="All">All Teams</option>
+              ${teams.map(t => `<option value="${t.loginId}" ${chestCardTeam === t.loginId ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <button class="btn btn-primary btn-block" onclick="downloadChestCardsPdf()">📄 Download Chest Cards PDF</button>
+        <span id="chestCardPdfLink"></span>
+      </div>
+      ${categoryPills(chestCardCat, 'filterChestCardsCat')}
+      <div class="chest-card-grid">
+        ${cardHtml || `<div class="empty-state"><span class="emoji">🎫</span>No students match this filter</div>`}
+      </div>
+    `;
+  };
+
+  function filterChestCardsCat(cat) { chestCardCat = cat; navigateTo('chestcards'); }
+  function filterChestCards() {
+    chestCardTeam = document.getElementById('ccTeamFilter').value;
+    navigateTo('chestcards');
+  }
+  async function downloadChestCardsPdf() {
+    showToast('Generating PDF…');
+    try {
+      const url = await run('generateChestCardsPDF', { category: chestCardCat, teamId: chestCardTeam });
+      document.getElementById('chestCardPdfLink').innerHTML = ` <a href="${url}" target="_blank" class="btn btn-green btn-sm">Open PDF</a>`;
+    } catch (e) {
+      showToast('Error: ' + e.message, true);
+    }
+  }
+
+  // ---- IMPORT / EXPORT (admin) ----
+  PAGE_RENDERERS.importexport = async (content) => {
+    content.innerHTML = `
+      <div class="page-title">💾 Import / Export</div>
+      <div class="card">
+        <h3 style="margin-top:0;">⬆️ Export Complete Backup</h3>
+        <p style="color:var(--text-muted);">Downloads all data as a JSON file</p>
+        <button class="btn btn-primary btn-block" id="exportBtn" onclick="exportBackup()">⬇️ Download Backup JSON</button>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0;">⬇️ Import Data (Replace All)</h3>
+        <p style="color:var(--text-muted);">Upload a JSON backup file — this will <b>replace ALL existing data</b></p>
+        <input type="file" id="importFile" accept=".json">
+        <button class="btn btn-orange" id="importBtn" style="margin-top:12px;" onclick="importBackup()">⬆️ Import & Replace</button>
+      </div>
+    `;
+  };
+  async function exportBackup() {
+    const btn = document.getElementById('exportBtn');
+    const originalLabel = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span> Preparing backup…';
+    try {
+      const json = await run('exportBackupJSON');
+      const blob = new Blob([json], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'backup.json';
+      a.click();
+      showToast('✅ Backup downloaded');
+    } catch (e) {
+      showToast('Export failed: ' + e.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = originalLabel;
+    }
+  }
+  async function importBackup() {
+    const file = document.getElementById('importFile').files[0];
+    if (!file) return showToast('Choose a file first', true);
+    if (!confirm('This will REPLACE all existing data. Continue?')) return;
+
+    const btn = document.getElementById('importBtn');
+    const originalLabel = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span> Importing… please wait';
+
+    try {
+      const text = await file.text();
+      const res = await run('importBackupJSON', text);
+      btn.disabled = false;
+      btn.innerHTML = originalLabel;
+      showImportDoneModal(res.counts);
+      navigateTo('importexport');
+    } catch (e) {
+      btn.disabled = false;
+      btn.innerHTML = originalLabel;
+      showToast('Import failed: ' + e.message, true);
+    }
+  }
+
+  function showImportDoneModal(counts) {
+    const rows = counts ? Object.keys(counts).map(k => `<tr><td>${esc(k)}</td><td style="text-align:right;">${counts[k]}</td></tr>`).join('') : '';
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay';
+    overlay.innerHTML = `
+      <div class="modal-box" style="text-align:center;">
+        <div style="font-size:48px;">✅</div>
+        <h3>Import Complete</h3>
+        <p style="color:var(--text-muted);">Your data has been uploaded and replaced successfully.</p>
+        ${rows ? `<table style="width:100%; margin:14px 0;"><tbody>${rows}</tbody></table>` : ''}
+        <button class="btn btn-primary btn-block" id="importDoneOkBtn">OK</button>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+    document.getElementById('importDoneOkBtn').onclick = () => overlay.remove();
+  }
+
+  // ---- ITEM REGISTRATION (admin + team) ----
+  let itemRegSelectedId = null;
+
+  PAGE_RENDERERS.itemreg = async (content) => {
+    const items = (await run('getItems')) || [];
+    const isAdmin = currentUser.role === 'admin';
+    if (!itemRegSelectedId && items[0]) itemRegSelectedId = items[0].ID;
+
+    function pillFor(i) {
+      return `
+      <span style="display:inline-flex; align-items:center; gap:4px;">
+        <button class="pill ${itemRegSelectedId === i.ID ? 'active' : ''}" onclick="setItemRegSelected('${i.ID}')">${esc(i.Name)}</button>
+        ${isAdmin ? `<button class="icon-btn icon-btn-delete" style="width:26px; height:26px; font-size:11px;" title="Delete item" onclick="deleteItemConfirm('${i.ID}')">🗑️</button>` : ''}
+      </span>`;
+    }
+
+    const bidayaItems = items.filter(i => i.Category === 'Bidaya');
+    const uoolaItems = items.filter(i => i.Category === 'Uoola');
+    const generalItems = items.filter(i => i.Category === 'General');
+    const otherItems = items.filter(i => !['Bidaya', 'Uoola', 'General'].includes(i.Category));
+
+    const columnsHtml = `
+      <div class="item-division-columns">
+        <div class="item-division-col">
+          <div class="item-division-header">Bidaya</div>
+          <div class="pill-row">${bidayaItems.map(pillFor).join('') || '<span style="color:var(--text-muted); font-size:13px;">No items yet</span>'}</div>
+        </div>
+        <div class="item-division-col">
+          <div class="item-division-header">Uoola</div>
+          <div class="pill-row">${uoolaItems.map(pillFor).join('') || '<span style="color:var(--text-muted); font-size:13px;">No items yet</span>'}</div>
+        </div>
+        <div class="item-division-col">
+          <div class="item-division-header">General</div>
+          <div class="pill-row">${generalItems.map(pillFor).join('') || '<span style="color:var(--text-muted); font-size:13px;">No items yet</span>'}</div>
+        </div>
+      </div>
+      ${otherItems.length ? `<div class="item-division-col" style="margin-top:16px;">
+        <div class="item-division-header" style="background:var(--text-muted);">Other</div>
+        <div class="pill-row">${otherItems.map(pillFor).join('')}</div>
+      </div>` : ''}
+    `;
+
+    content.innerHTML = `
+      <div class="page-title">🎵 Item Registration</div>
+      ${isAdmin ? `
+      <div style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:16px;">
+        <button class="btn btn-primary" id="itemRegToggleBtn" onclick="toggleItemRegForm()">+ Add Item</button>
+        <button class="btn btn-outline" onclick="seedDefaultItemsNowConfirm()">🌱 Add Default Items</button>
+        <button class="btn btn-outline" onclick="pruneNonDefaultItemsConfirm()">🧹 Remove Non-Default Items</button>
+      </div>
+      <div class="card hidden" id="itemRegFormCard">
+        <h3 style="margin-top:0;">+ Add Item</h3>
+        <div class="form-grid">
+          <div class="field-group"><label>Item Name</label><input id="itemRegName" placeholder="e.g. SONG MLM"></div>
+          <div class="field-group"><label>Division</label>
+            <select id="itemRegCategory">
+              <option value="Bidaya">Bidaya</option>
+              <option value="Uoola">Uoola</option>
+              <option value="General">General</option>
+            </select>
+          </div>
+          <div class="field-group"><label>Max Entries per Team</label><input id="itemRegMaxPerTeam" type="number" min="1" value="3"></div>
+        </div>
+        <button class="btn btn-primary btn-block" onclick="addItemRegSubmit()">+ Add Item</button>
+      </div>` : ''}
+      ${items.length ? columnsHtml : `
+        <div class="empty-state">
+          <span class="emoji">🎵</span>
+          No items yet${isAdmin ? ' — click "Add Default Items" above, or add one manually' : ''}
+          ${isAdmin ? `<div style="margin-top:14px; display:flex; gap:10px; justify-content:center;">
+            <button class="btn btn-outline btn-sm" onclick="navigateTo('itemreg')">🔄 Refresh</button>
+            <button class="btn btn-outline btn-sm" onclick="debugItemsSheetNow()">🔍 Check Raw Sheet Data</button>
+          </div>` : ''}
+        </div>`}
+      <div id="itemRegBoardArea"></div>
+    `;
+    if (itemRegSelectedId) loadItemRegBoard();
+  };
+
+  async function deleteItemConfirm(id) {
+    if (!confirm('Delete this item and all its registrations? This cannot be undone.')) return;
+    await run('deleteItem', id);
+    showToast('Item deleted');
+    itemRegSelectedId = null;
+    navigateTo('itemreg');
+  }
+
+  async function seedDefaultItemsNowConfirm() {
+    try {
+      const res = await run('seedDefaultItemsNow');
+      if (res && res.success) {
+        showToast(res.added
+          ? `Added ${res.added} item(s). "${res.sheetName}" sheet now has ${res.totalItemsNow} item(s) total.`
+          : `No new items added — sheet already has ${res.totalItemsNow} item(s) matching the defaults.`);
+        itemRegSelectedId = null;
+        navigateTo('itemreg');
+      } else {
+        showToast((res && res.message) || 'Could not add default items', true);
+      }
+    } catch (e) {
+      showToast('Error: ' + e.message, true);
+    }
+  }
+
+  async function debugItemsSheetNow() {
+    try {
+      const raw = await run('debugItemsSheet');
+      const info = JSON.parse(raw);
+      alert(
+        'Spreadsheet: ' + info.spreadsheetName + '\n' +
+        'Sheet name: ' + info.sheetName + '\n' +
+        'Last row: ' + info.lastRow + '\n' +
+        'Headers: ' + JSON.stringify(info.headers) + '\n\n' +
+        'First rows of data:\n' + JSON.stringify(info.sampleRows, null, 2) +
+        '\n\nIf lastRow is 10 (9 items + header) but this app still shows "No items yet",\n' +
+        'that confirms it\'s a stale client cache — do a hard refresh or open in a private window.'
+      );
+    } catch (e) {
+      alert('Debug failed: ' + e.message);
+    }
+  }
+
+  async function pruneNonDefaultItemsConfirm() {
+    if (!confirm('Remove every item that is not in the current default list, along with their registrations? This cannot be undone.')) return;
+    const res = await run('pruneNonDefaultItems');
+    if (res && res.success) {
+      showToast(res.removed ? `Removed ${res.removed} item(s): ${res.removedNames.join(', ')}` : 'Nothing to remove — already matches the default list');
+      itemRegSelectedId = null;
+      navigateTo('itemreg');
+    } else {
+      showToast('Could not clean up items', true);
+    }
+  }
+
+  function toggleItemRegForm() {
+    document.getElementById('itemRegFormCard').classList.toggle('hidden');
+    document.getElementById('itemRegToggleBtn').classList.toggle('hidden');
+  }
+
+  async function addItemRegSubmit() {
+    const name = document.getElementById('itemRegName').value.trim();
+    const category = document.getElementById('itemRegCategory').value.trim();
+    const maxPerTeam = document.getElementById('itemRegMaxPerTeam').value;
+    if (!name) return showToast('Please enter an item name', true);
+    const res = await run('addItem', { name, category, maxPerTeam });
+    if (res.success) {
+      showToast('Item added');
+      itemRegSelectedId = res.id;
+      navigateTo('itemreg');
+    } else {
+      showToast(res.message || 'Could not add item', true);
+    }
+  }
+
+  function setItemRegSelected(id) { itemRegSelectedId = id; navigateTo('itemreg'); }
+
+  function fmtDateTime(v) {
+    if (!v) return '';
+    const d = new Date(v);
+    if (isNaN(d)) return String(v);
+    return d.toLocaleString();
+  }
+
+  async function loadItemRegBoard() {
+    const area = document.getElementById('itemRegBoardArea');
+    area.innerHTML = '<div class="empty-state"><span class="spinner" style="border-top-color:var(--accent-1); border-color:rgba(108,92,231,.25);"></span></div>';
+    const isAdmin = currentUser.role === 'admin';
+
+    if (isAdmin) {
+      const board = await run('getItemBoardForAdmin', itemRegSelectedId);
+      const rows = (board && board.rows) || [];
+      const itemName = (board && board.item) ? board.item.Name : '';
+      const itemDivision = (board && board.item) ? board.item.Category : '';
+      area.innerHTML = `
+        <div class="item-board-wrap">
+          <div class="item-title-bar">${esc(itemName)}${itemDivision ? " — " + esc(itemDivision) : ""}</div>
+          <table class="item-board">
+            <thead><tr><th>Team</th><th>Count</th><th>Chest.No</th><th>Student</th><th>Song Name</th><th>Date &amp;Time</th><th>Status</th></tr></thead>
+            <tbody>${rows.map(r => `
+              <tr>
+                <td class="item-team-cell">${esc(r.teamName)}</td>
+                <td>${r.slot}</td>
+                <td>${esc(r.chestNo) || '—'}</td>
+                <td>${esc(r.studentName) || '—'}</td>
+                <td>${r.link ? `<a href="${esc(r.link)}" target="_blank">${esc(r.link.length > 40 ? r.link.slice(0, 40) + '…' : r.link)}</a>` : '<span class="item-link-empty">Not registered</span>'}</td>
+                <td>${esc(fmtDateTime(r.registeredAt)) || '—'}</td>
+                <td>${r.id ? `
+                  <select class="item-status-select item-status-select-${(r.status || 'Pending').toLowerCase()}" onchange="setItemStatus('${r.id}', this.value); this.className = 'item-status-select item-status-select-' + this.value.toLowerCase();">
+                    <option value="Pending" ${r.status === 'Pending' ? 'selected' : ''}>PENDING</option>
+                    <option value="Accepted" ${r.status === 'Accepted' ? 'selected' : ''}>ACCEPTED</option>
+                    <option value="Rejected" ${r.status === 'Rejected' ? 'selected' : ''}>REJECTED</option>
+                  </select>` : '<span class="item-status-none">Empty slot</span>'}</td>
+              </tr>`).join('') || `<tr><td colspan="7" style="text-align:center; padding:30px;">No teams yet</td></tr>`}</tbody>
+          </table>
+        </div>
+      `;
+    } else {
+      const [board, allStudents] = await Promise.all([
+        run('getItemBoardForTeam', itemRegSelectedId, currentUser.linkedId),
+        run('getStudents', { category: 'All' })
+      ]);
+      const rows = (board && board.rows) || [];
+      const myStudents = (allStudents || []).filter(s => s.teamId === currentUser.linkedId);
+      const itemName = (board && board.item) ? board.item.Name : '';
+      const itemDivision = (board && board.item) ? board.item.Category : '';
+      const myTeamName = rows.length ? rows[0].teamName : (currentUser.displayName || '');
+
+      area.innerHTML = `
+        <div class="item-board-wrap">
+          <div class="item-title-bar">${esc(itemName)}${itemDivision ? " — " + esc(itemDivision) : ""}</div>
+          <table class="item-board">
+            <thead><tr><th>Team</th><th>Count</th><th>Chest.No</th><th>Song Name</th><th>Date &amp;Time</th><th>Status</th><th>Action</th></tr></thead>
+            <tbody>${rows.map(r => `
+              <tr>
+                <td class="item-team-cell">${esc(myTeamName)}</td>
+                <td>${r.slot}</td>
+                <td>${esc(r.chestNo) || '—'}</td>
+                <td>${r.link ? `<a href="${esc(r.link)}" target="_blank">${esc(r.link.length > 45 ? r.link.slice(0, 45) + '…' : r.link)}</a>` : '<span class="item-link-empty">Not registered</span>'}</td>
+                <td>${esc(fmtDateTime(r.registeredAt)) || '—'}</td>
+                <td>${r.status ? `<span class="item-status-badge item-status-${r.status.toLowerCase()}">${esc(r.status.toUpperCase())}</span>` : ''}</td>
+                <td>
+                  ${!r.id ? `<button class="btn btn-primary btn-sm" onclick="openItemRegSlotForm(${r.slot})">+ Register</button>` : ''}
+                  ${r.id && r.status === 'Rejected' ? `<button class="btn btn-orange btn-sm" onclick="openItemRegEditForm('${r.id}', '${esc(r.link)}')">✏️ Edit Link</button>` : ''}
+                </td>
+              </tr>`).join('')}</tbody>
+          </table>
+        </div>
+        <div id="itemRegSlotFormArea"></div>
+      `;
+      window._itemRegMyStudents = myStudents;
+    }
+  }
+
+  async function setItemStatus(entryId, status) {
+    const res = await run('setItemEntryStatus', entryId, status, currentUser.username);
+    if (res && res.success) {
+      showToast('Status updated');
+    } else {
+      showToast((res && res.message) || 'Could not update status', true);
+      loadItemRegBoard();
+    }
+  }
+
+  function openItemRegSlotForm(slot) {
+    const students = window._itemRegMyStudents || [];
+    const area = document.getElementById('itemRegSlotFormArea');
+    area.innerHTML = '';
+
+    const card = document.createElement('div');
+    card.className = 'card';
+
+    const heading = document.createElement('h3');
+    heading.style.marginTop = '0';
+    heading.textContent = 'Register Entry — Slot ' + slot;
+    card.appendChild(heading);
+
+    const formGrid = document.createElement('div');
+    formGrid.className = 'form-grid';
+
+    const studentGroup = document.createElement('div');
+    studentGroup.className = 'field-group';
+    const studentLabel = document.createElement('label');
+    studentLabel.textContent = 'Student';
+    const studentSelect = document.createElement('select');
+    studentSelect.id = 'itemRegSlotChest';
+    if (students.length) {
+      students.forEach(s => {
+        const opt = document.createElement('option');
+        opt.value = s.chestNo;
+        opt.textContent = s.chestNo + ' — ' + s.name;
+        studentSelect.appendChild(opt);
+      });
+    } else {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'No students on your team';
+      studentSelect.appendChild(opt);
+    }
+    studentGroup.appendChild(studentLabel);
+    studentGroup.appendChild(studentSelect);
+
+    const linkGroup = document.createElement('div');
+    linkGroup.className = 'field-group';
+    const linkLabel = document.createElement('label');
+    linkLabel.textContent = 'Link';
+    const linkInput = document.createElement('input');
+    linkInput.id = 'itemRegSlotLink';
+    linkInput.placeholder = 'https://...';
+    linkInput.autocomplete = 'off';
+    linkGroup.appendChild(linkLabel);
+    linkGroup.appendChild(linkInput);
+
+    formGrid.appendChild(studentGroup);
+    formGrid.appendChild(linkGroup);
+    card.appendChild(formGrid);
+
+    const submitBtn = document.createElement('button');
+    submitBtn.type = 'button';
+    submitBtn.className = 'btn btn-primary';
+    submitBtn.style.width = 'auto';
+    submitBtn.style.display = 'inline-flex';
+    submitBtn.textContent = 'Submit';
+    submitBtn.addEventListener('click', submitItemRegSlot);
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'btn btn-outline';
+    cancelBtn.style.marginLeft = '10px';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.addEventListener('click', () => { area.innerHTML = ''; });
+
+    card.appendChild(submitBtn);
+    card.appendChild(cancelBtn);
+    area.appendChild(card);
+  }
+
+  async function submitItemRegSlot() {
+    const chestNo = document.getElementById('itemRegSlotChest').value;
+    const link = document.getElementById('itemRegSlotLink').value.trim();
+    if (!chestNo) return showToast('No student selected', true);
+    if (!link) return showToast('Please enter a link', true);
+    const res = await run('registerItemEntry', itemRegSelectedId, currentUser.linkedId, chestNo, link);
+    if (res.success) {
+      showToast('Registered');
+      loadItemRegBoard();
+    } else {
+      showToast(res.message || 'Could not register', true);
+    }
+  }
+
+  function openItemRegEditForm(entryId, currentLink) {
+    const area = document.getElementById('itemRegSlotFormArea');
+    area.innerHTML = `
+      <div class="card">
+        <h3 style="margin-top:0;">✏️ Edit Link (resubmit)</h3>
+        <div class="field-group"><label>New Link</label><input id="itemRegEditLink" value="${esc(currentLink)}" autocomplete="off"></div>
+        <button class="btn btn-primary" style="width:auto; display:inline-flex;" onclick="submitItemRegEdit('${entryId}')">Resubmit</button>
+        <button class="btn btn-outline" onclick="document.getElementById('itemRegSlotFormArea').innerHTML=''">Cancel</button>
+      </div>
+    `;
+  }
+
+  async function submitItemRegEdit(entryId) {
+    const link = document.getElementById('itemRegEditLink').value.trim();
+    if (!link) return showToast('Please enter a link', true);
+    const res = await run('updateItemEntryLink', entryId, currentUser.linkedId, link);
+    if (res.success) {
+      showToast('Link updated — pending review again');
+      loadItemRegBoard();
+    } else {
+      showToast(res.message || 'Could not update', true);
+    }
+  }
+
+  // ---- SCHEDULE ----
+  PAGE_RENDERERS.schedule = async (content) => {
+    const [comps, schedule] = await Promise.all([
+      run('getCompetitions').then(r => r || []),
+      run('getSchedule').then(r => r || [])
+    ]);
+    const isAdmin = currentUser.role === 'admin';
+    content.innerHTML = `
+      <div class="page-title">📅 Schedule</div>
+      ${isAdmin ? `
+      <div class="card">
+        <div class="form-grid">
+          <div class="field-group"><label>Competition</label>
+            <select id="schComp">${comps.map(c => `<option value="${c.ID}">${esc(c.Name)}</option>`).join('')}</select>
+          </div>
+          <div class="field-group"><label>Date</label><input id="schDate" type="date"></div>
+          <div class="field-group"><label>Time</label><input id="schTime" type="time"></div>
+          <div class="field-group"><label>Venue</label><input id="schVenue"></div>
+        </div>
+        <button class="btn btn-primary btn-block" onclick="addSchedSubmit()">+ Add to Schedule</button>
+      </div>` : ''}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Competition</th><th>Date</th><th>Time</th><th>Venue</th>${isAdmin ? '<th>Actions</th>' : ''}</tr></thead>
+          <tbody>${schedule.map(s => `<tr><td>${esc(s.competitionName)}</td><td>${esc(s.date)}</td><td>${esc(s.time)}</td><td>${esc(s.venue)}</td>
+          ${isAdmin ? `<td class="action-icons"><button onclick="deleteSchedConfirm('${s.id}')">🗑️</button></td>` : ''}</tr>`).join('') || '<tr><td colspan="5" style="text-align:center; padding:30px;">No schedule entries yet</td></tr>'}</tbody>
+        </table>
+      </div>
+    `;
+  };
+  async function addSchedSubmit() {
+    const entry = {
+      competitionId: document.getElementById('schComp').value,
+      date: document.getElementById('schDate').value,
+      time: document.getElementById('schTime').value,
+      venue: document.getElementById('schVenue').value,
+      notes: ''
+    };
+    if (!entry.competitionId) return showToast('Please select a competition', true);
+
+    try {
+      const res = await run('addScheduleEntry', entry);
+      if (res && res.success) {
+        showToast('Added to schedule');
+        navigateTo('schedule');
+      } else {
+        showToast((res && res.message) || 'Could not add to schedule', true);
+      }
+    } catch (e) {
+      showToast('Error: ' + e.message, true);
+    }
+  }
+
+  async function deleteSchedConfirm(id) {
+    if (!confirm('Remove this entry?')) return;
+    await run('deleteScheduleEntry', id);
+    navigateTo('schedule');
+  }
+
+  // ---- JURY MANAGEMENT (admin) ----
+  PAGE_RENDERERS.jurymanage = async (content) => {
+    const jury = (await run('getJuryUsers')) || [];
+    content.innerHTML = `
+      <div class="page-title">🧑‍⚖️ Jury Accounts</div>
+      <div class="card">
+        <div class="form-grid">
+          <div class="field-group"><label>Username</label><input id="juryUsername"></div>
+          <div class="field-group"><label>Display Name</label><input id="juryDisplayName"></div>
+        </div>
+        <button class="btn btn-primary btn-block" onclick="addJurySubmit()">+ Add Jury Account</button>
+        <p style="color:var(--text-muted); margin-top:10px;">Default password: <b>123456</b></p>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Username</th><th>Name</th><th>Actions</th></tr></thead>
+          <tbody>${jury.map(j => `<tr><td>${esc(j.Username)}</td><td>${esc(j.DisplayName)}</td>
+          <td class="action-icons"><button onclick="resetJuryPw('${j.Username}')">🔑</button></td></tr>`).join('') || '<tr><td colspan="3" style="text-align:center; padding:30px;">No jury accounts yet</td></tr>'}</tbody>
+        </table>
+      </div>
+    `;
+  };
+  async function addJurySubmit() {
+    const username = document.getElementById('juryUsername').value.trim();
+    const name = document.getElementById('juryDisplayName').value.trim();
+    if (!username || !name) return showToast('Please fill all fields', true);
+    const res = await run('addJuryUser', username, name);
+    if (res.success) { showToast('Jury account created'); navigateTo('jurymanage'); } else showToast(res.message, true);
+  }
+  async function resetJuryPw(username) {
+    const res = await run('adminResetPassword', username);
+    showToast(res.message);
+  }
+
+  // ---- SETTINGS (admin) ----
+  PAGE_RENDERERS.settings = async (content) => {
+    const s = await run('getSettings');
+    content.innerHTML = `
+      <div class="page-title">⚙️ Settings</div>
+      <div class="card">
+        <div class="field-group"><label>Event Name</label><input id="setEventName" value="${esc(s.eventName)}"></div>
+        <div class="field-group"><label>Organization Name</label><input id="setOrgName" value="${esc(s.orgName)}"></div>
+        <div class="field-group"><label>Logo URL</label><input id="setLogoUrl" value="${esc(s.logoUrl)}"></div>
+        <div class="field-group"><label>Accent Color</label><input id="setAccentColor" type="color" value="${s.accentColor || '#6C5CE7'}"></div>
+        <div class="field-group"><label>Max Programs per Student per Category (0 = unlimited)</label><input id="setMaxProg" type="number" value="${s.maxProgramsPerCategory || 0}"></div>
+        <div class="field-group"><label>Max General Programs per Student (0 = unlimited)</label><input id="setMaxGen" type="number" value="${s.maxGeneralPrograms || 0}"></div>
+        <div class="field-group">
+          <label>Portal Status: <span class="badge ${s.portalStatus === 'Open' ? 'badge-open' : 'badge-closed'}">${esc(s.portalStatus)}</span></label>
+          <button class="btn btn-outline" onclick="togglePortal()">Toggle Portal Status</button>
+        </div>
+        <button class="btn btn-green" onclick="saveSettingsSubmit()">💾 Save Settings</button>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0;">🔢 Competition ID Format</h3>
+        <p style="color:var(--text-muted);">
+          New competitions automatically get a readable ID like <b>JB001</b> (Junior Boys), <b>KG001</b> (Kiddies Girls) — a
+          category-code prefix plus a sequential number, instead of a random ID.
+        </p>
+        <p style="color:var(--text-muted);">
+          To convert your <b>existing</b> competitions to this format too, use the button below. It safely updates every
+          registration, attendance record, result, and schedule entry that references them — nothing gets lost or orphaned.
+        </p>
+        <button class="btn btn-orange" onclick="renumberCompIdsConfirm()">🔢 Renumber Existing Competition IDs</button>
+      </div>
+    `;
+  };
+  async function renumberCompIdsConfirm() {
+    if (!confirm('This will renumber ALL existing competitions to the JB001-style format and update every registration, attendance, result, and schedule entry that references them. This cannot be undone. Continue?')) return;
+    try {
+      const res = await run('renumberAllCompetitionIds');
+      if (res && res.success) {
+        showToast(`Renumbered ${res.competitionsRenumbered} competition(s), updated ${res.referencesUpdated} reference(s)`);
+      } else {
+        showToast('Could not renumber competitions', true);
+      }
+    } catch (e) {
+      showToast('Error: ' + e.message, true);
+    }
+  }
+  async function saveSettingsSubmit() {
+    const obj = {
+      eventName: document.getElementById('setEventName').value,
+      orgName: document.getElementById('setOrgName').value,
+      logoUrl: document.getElementById('setLogoUrl').value,
+      accentColor: document.getElementById('setAccentColor').value,
+      maxProgramsPerCategory: document.getElementById('setMaxProg').value,
+      maxGeneralPrograms: document.getElementById('setMaxGen').value
+    };
+    await run('saveSettings', obj);
+    settingsCache = await run('getSettings');
+    document.getElementById('sbEventName').textContent = settingsCache.eventName;
+    document.getElementById('sbOrgName').textContent = settingsCache.orgName;
+    showToast('Settings saved');
+  }
+  async function togglePortal() {
+    await run('togglePortalStatus');
+    navigateTo('settings');
+  }
+
+  // ---- MY TEAM (team role) ----
+  PAGE_RENDERERS.myteam = async (content) => {
+    const [students, teamsList] = await Promise.all([
+      run('getStudents', { category: 'All' }).then(r => r || []),
+      run('getTeams').then(r => r || [])
+    ]);
+    const mine = students.filter(s => s.teamId === currentUser.linkedId);
+    const mineTeam = teamsList.find(t => t.loginId === currentUser.linkedId);
+    content.innerHTML = `
+      <div class="page-title">👥 My Team — ${esc(currentUser.displayName)}</div>
+      <div class="stats-grid">
+        <div class="stat-card"><div class="num">${mine.length}</div><div class="label">Students</div></div>
+        <div class="stat-card"><div class="num">${mineTeam ? mineTeam.points : 0}</div><div class="label">Total Points</div></div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Photo</th><th>Chest No</th><th>Name</th><th>Category</th><th>Upload</th></tr></thead>
+          <tbody>${mine.map(s => `<tr><td>${avatarHtml(s.name, s.photoUrl, 40)}</td><td>${esc(s.chestNo)}</td><td>${esc(s.name)}</td><td>${esc(s.category)}</td><td class="action-icons"><button onclick="pickStudentPhoto('${s.chestNo}')" title="Upload photo">📷</button></td></tr>`).join('') || '<tr><td colspan="5" style="text-align:center; padding:30px;">No students yet</td></tr>'}</tbody>
+        </table>
+      </div>
+    `;
+  };
+
+  // ---- REGISTER FOR COMPETITIONS (Team) ----
+  let regCompCatTab = null;
+  let regCompCache = [];
+
+  // ---- PARTICIPATION LIST (Team) ----
+  PAGE_RENDERERS.participation = async (content) => {
+    const list = (await run('getTeamParticipationList', currentUser.linkedId)) || [];
+    const rows = list.map(s => `
+      <tr>
+        <td><span class="reg-chest-badge">${esc(s.chestNo)}</span></td>
+        <td><b>${esc(s.name)}</b></td>
+        <td><span class="badge-lavender">${esc(s.category)}</span></td>
+        <td>${s.competitions.length ? esc(s.competitions.join(', ')) : '—'}</td>
+      </tr>`).join('');
+
+    content.innerHTML = `
+      <div class="page-title">📋 Participation List</div>
+      <button class="btn btn-primary btn-block" id="participationPdfBtn" onclick="downloadParticipationPdf()" style="margin-bottom:16px;">📄 Download PDF</button>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Chest</th><th>Name</th><th>Category</th><th>Competitions</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="4" style="text-align:center; padding:30px;">No students yet</td></tr>'}</tbody>
+        </table>
+      </div>
+    `;
+  };
+
+  async function downloadParticipationPdf() {
+    const btn = document.getElementById('participationPdfBtn');
+    const original = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span> Generating…';
+    try {
+      const url = await run('generateTeamParticipationPDF', currentUser.linkedId);
+      window.open(url, '_blank');
+      showToast('PDF ready');
+    } catch (e) {
+      showToast('Could not generate PDF: ' + e.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = original;
+    }
+  }
+
+  PAGE_RENDERERS.registercomp = async (content) => {
+    const cats = (await run('getTeamCompetitionCategories', currentUser.linkedId)) || [];
+    if (!regCompCatTab || !cats.find(c => c.ID === regCompCatTab)) {
+      regCompCatTab = cats[0] ? cats[0].ID : null;
+    }
+    if (!regCompCatTab) {
+      content.innerHTML = `
+        <div class="page-title">📝 Register for Competitions</div>
+        <div class="empty-state"><span class="emoji">📝</span>No students on your team yet — add students before registering for competitions.</div>
+      `;
+      return;
+    }
+
+    regCompCache = (await run('getTeamRegistrationBoard', currentUser.linkedId, regCompCatTab)) || [];
+
+    const isGeneralName = c => /general/i.test(c.ID) || /general/i.test(c.Name || '');
+    const tabs = cats.map(c => {
+      const icon = isGeneralName(c) ? '🌐' : '';
+      return `<button class="pill ${regCompCatTab === c.ID ? 'active' : ''}" onclick="setRegCompTab('${c.ID}')">${icon ? icon + ' ' : ''}${esc(c.Name)}</button>`;
+    }).join('');
+    const currentTabIsGeneral = isGeneralName(cats.find(c => c.ID === regCompCatTab) || {});
+    const searchPlaceholder = currentTabIsGeneral
+      ? '🔍 Search any of your students (all categories) by chest no or name…'
+      : '🔍 Search by chest no or name to add…';
+
+    const cards = regCompCache.map(c => {
+      if (c.teamEntries) {
+        const slotHtml = c.slots.map(s => s.registered
+          ? `<div class="reg-chip" style="flex-wrap:wrap; border-radius:14px;">
+               <span class="reg-chest-badge">Team ${s.slot}</span>
+               ${s.members.map(m => `<span>${esc(m.name)}${m.role ? ' (' + esc(m.role) + ')' : ''}</span>`).join(', ')}
+               <button title="Remove team" onclick="unregisterFromComp('${c.ID}','${s.chestNo}')">✕</button>
+             </div>`
+          : `<button class="btn btn-primary btn-sm" onclick="openTeamEntryModal('${c.ID}', ${s.slot})">+ Register Team ${s.slot}</button>`
+        ).join(' ');
+        return `
+          <div class="reg-comp-card">
+            <div class="reg-comp-head">
+              <div class="reg-comp-title"><h4>${esc(c.Name)}</h4><span class="badge-lavender">${c.GroupSize || c.slots.length} Teams${c.MemberLimit ? ' · max ' + c.MemberLimit + ' each' : ''}</span>${typeBadgeHtml(c.Type)}</div>
+              <div class="reg-comp-counts">Teams: ${c.slots.filter(s => s.registered).length} / ${c.slots.length}</div>
+            </div>
+            <div class="reg-chip-row">${slotHtml}</div>
+          </div>`;
+      }
+
+      const max = Number(c.MaxPerTeam) || 0;
+      const used = c.registered.length;
+      const left = max > 0 ? Math.max(0, max - used) : '∞';
+      const typeBadge = typeBadgeHtml(c.Type);
+      const chips = c.registered.map(r => `
+        <div class="reg-chip">
+          <span class="reg-chest-badge">${esc(r.chestNo)}</span> ${esc(r.name)}
+          <button title="Remove" onclick="unregisterFromComp('${c.ID}','${r.chestNo}')">✕</button>
+        </div>`).join('');
+      return `
+        <div class="reg-comp-card">
+          <div class="reg-comp-head">
+            <div class="reg-comp-title">
+              <h4>${esc(c.Name)}</h4>
+              <span class="badge-lavender">${c.IsGroup === 'Yes' ? 'Group' : 'Individual'}</span>
+              ${typeBadge}
+              <button class="icon-btn icon-btn-view" title="View all registrations" onclick="viewCompRegs('${c.ID}')">👁️</button>
+            </div>
+            <div class="reg-comp-counts">Max: ${max || '∞'} &nbsp;|&nbsp; Used: ${used} &nbsp;|&nbsp; Left: ${left}</div>
+          </div>
+          <div class="reg-chip-row">
+            ${chips || '<p style="color:var(--text-muted); margin:0;">No students registered yet</p>'}
+          </div>
+          <div class="reg-search-wrap">
+            <input placeholder="${esc(searchPlaceholder)}" oninput="regCompSearch('${c.ID}', this)" onfocus="regCompSearch('${c.ID}', this)">
+            <div class="reg-search-dropdown hidden" id="regDropdown-${c.ID}"></div>
+          </div>
+        </div>`;
+    }).join('');
+
+    content.innerHTML = `
+      <div class="page-title">📝 Register for Competitions</div>
+      <div class="info-banner">
+        <span class="info-icon">i</span>
+        <div>
+          For <b>General</b> competitions, all your students from any category are eligible.<br>
+          For category-specific competitions, only students of that category can be registered.<br>
+          Use the <b>search box</b> below each competition to find students by chest number or name.
+        </div>
+      </div>
+      <div class="pill-row">${tabs}</div>
+      ${cards || `<div class="empty-state"><span class="emoji">🏆</span>No competitions in this category yet</div>`}
+    `;
+  };
+
+  function setRegCompTab(catId) { regCompCatTab = catId; navigateTo('registercomp'); }
+
+  let regCompSearchTimer = null;
+  function regCompSearch(compId, input) {
+    clearTimeout(regCompSearchTimer);
+    const query = input.value;
+    regCompSearchTimer = setTimeout(async () => {
+      const results = (await run('searchEligibleStudents', currentUser.linkedId, regCompCatTab, query)) || [];
+      const comp = regCompCache.find(c => c.ID === compId);
+      const alreadyIn = new Set((comp ? comp.registered : []).map(r => String(r.chestNo)));
+      const available = results.filter(s => !alreadyIn.has(String(s.chestNo)));
+      const dropdown = document.getElementById('regDropdown-' + compId);
+      if (!query && !available.length) { dropdown.classList.add('hidden'); return; }
+      dropdown.innerHTML = available.length
+        ? available.map(s => `
+            <div class="reg-search-item" onclick="registerToComp('${compId}','${s.chestNo}')">
+              <span class="reg-chest-badge">${esc(s.chestNo)}</span>
+              <span>${esc(s.name)}</span>
+              <span class="badge-lavender" style="margin-left:auto;">${esc(s.category)}</span>
+            </div>`).join('')
+        : `<div class="reg-search-item" style="color:var(--text-muted); cursor:default;">No eligible students found</div>`;
+      dropdown.classList.remove('hidden');
+    }, 200);
+  }
+
+  async function registerToComp(compId, chestNo) {
+    const res = await run('registerStudent', compId, chestNo);
+    if (res.success) {
+      showToast('Registered');
+      navigateTo('registercomp');
+    } else {
+      showToast(res.message || 'Could not register', true);
+    }
+  }
+
+  async function unregisterFromComp(compId, chestNo) {
+    if (!confirm('Remove this registration?')) return;
+    try {
+      const res = await run('unregisterStudent', compId, chestNo);
+      if (res && res.success === false) return showToast(res.message || 'Could not remove', true);
+      showToast('Removed');
+      navigateTo('registercomp');
+    } catch (e) {
+      showToast('Error: ' + e.message, true);
+    }
+  }
+
+  async function openTeamEntryModal(compId, slot) {
+    const comp = regCompCache.find(c => c.ID === compId);
+    if (!comp) return;
+    const maxSize = Number(comp.MemberLimit) || 0;
+    const taken = new Set();
+    comp.slots.forEach(s => s.members.forEach(m => taken.add(String(m.chestNo))));
+
+    const all = (await run('searchEligibleStudents', currentUser.linkedId, regCompCatTab, '', 500)) || [];
+    const students = all.filter(s => !taken.has(String(s.chestNo)));
+
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay';
+    overlay.innerHTML = `
+      <div class="modal-box" style="max-width:480px;">
+        <h3>Team ${slot} — ${esc(comp.Name)}</h3>
+        <p style="color:var(--text-muted); margin-top:0;">Select the students for this team${maxSize ? ' (max ' + maxSize + ')' : ''}.</p>
+        <input id="teSearch" placeholder="🔍 Search by chest no or name…" style="margin-bottom:10px;">
+        <div id="teList" style="max-height:300px; overflow-y:auto; border:1px solid var(--border); border-radius:12px;">
+          ${students.map(s => `
+            <label class="reg-search-item teRow" data-text="${esc((s.chestNo + ' ' + s.name).toLowerCase())}" style="margin:0;">
+              <input type="checkbox" class="teCheck" value="${esc(s.chestNo)}" style="width:auto;">
+              <span class="reg-chest-badge">${esc(s.chestNo)}</span>
+              <span>${esc(s.name)}</span>
+              <span class="badge-lavender" style="margin-left:auto;">${esc(s.category)}</span>
+              ${comp.RoleMode ? `<select class="teRole" data-chest="${esc(s.chestNo)}" style="width:auto; margin-left:8px; display:none;">
+                <option value="">Role…</option>
+                <option value="Narrator">🎤 Narrator</option>
+                <option value="Singer">🎵 Singer</option>
+              </select>` : ''}
+            </label>`).join('') || '<div style="padding:16px; color:var(--text-muted);">No eligible students available</div>'}
+        </div>
+        <div id="teCount" style="margin:10px 0; font-weight:700;">Selected: 0${maxSize ? ' / ' + maxSize : ''}</div>
+        <div style="display:flex; justify-content:flex-end; gap:10px;">
+          <button class="btn btn-outline" id="teCancel">Cancel</button>
+          <button class="btn btn-primary" id="teSave">✅ Register Team ${slot}</button>
+        </div>
+      </div>`;
+    document.body.appendChild(overlay);
+
+    const updateCount = () => {
+      const n = overlay.querySelectorAll('.teCheck:checked').length;
+      document.getElementById('teCount').textContent = 'Selected: ' + n + (maxSize ? ' / ' + maxSize : '');
+    };
+    overlay.querySelectorAll('.teCheck').forEach(cb => cb.addEventListener('change', () => {
+      const sel = cb.closest('.teRow').querySelector('.teRole');
+      if (sel) { sel.style.display = cb.checked ? '' : 'none'; if (!cb.checked) sel.value = ''; }
+      updateCount();
+    }));
+    document.getElementById('teSearch').addEventListener('input', e => {
+      const q = e.target.value.trim().toLowerCase();
+      overlay.querySelectorAll('.teRow').forEach(row => {
+        row.style.display = row.dataset.text.indexOf(q) > -1 ? '' : 'none';
+      });
+    });
+    document.getElementById('teCancel').onclick = () => overlay.remove();
+    document.getElementById('teSave').onclick = async () => {
+      const chosen = Array.from(overlay.querySelectorAll('.teCheck:checked')).map(cb => cb.value);
+      if (!chosen.length) return showToast('Select at least one student', true);
+      if (maxSize && chosen.length > maxSize) return showToast('Maximum ' + maxSize + ' students allowed', true);
+      const roles = {};
+      if (comp.RoleMode) {
+        const selects = Array.from(overlay.querySelectorAll('.teRole'));
+        for (const c of chosen) {
+          const sel = selects.find(x => x.dataset.chest === String(c));
+          if (!sel || !sel.value) return showToast('Choose Narrator or Singer for every selected student', true);
+          roles[c] = sel.value;
+        }
+      }
+      const btn = document.getElementById('teSave');
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span>';
+      try {
+        const res = await run('registerTeamEntry', compId, currentUser.linkedId, slot, chosen, roles);
+        if (res.success) {
+          overlay.remove();
+          showToast('Team ' + slot + ' registered');
+          navigateTo('registercomp');
+        } else {
+          btn.disabled = false;
+          btn.textContent = '✅ Register Team ' + slot;
+          showToast(res.message || 'Could not register', true);
+        }
+      } catch (e) {
+        btn.disabled = false;
+        btn.textContent = '✅ Register Team ' + slot;
+        showToast('Error: ' + e.message, true);
+      }
+    };
+  }
+
+  // ---- MY RESULTS (student role) ----
+  PAGE_RENDERERS.myresults = async (content) => {
+    const [allResults, students] = await Promise.all([
+      run('getAllResults').then(r => r || []),
+      run('getStudents', { category: 'All' }).then(r => r || [])
+    ]);
+    const me = students.find(s => String(s.chestNo) === String(currentUser.linkedId));
+    const mine = allResults.filter(r => r.studentName === (me ? me.name : '___none___'));
+    content.innerHTML = `
+      <div class="page-title">🎓 My Results — ${esc(currentUser.displayName)}</div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Competition</th><th>Position</th><th>Grade</th><th>Points</th></tr></thead>
+          <tbody>${mine.map(r => `<tr><td>${esc(r.competitionName)}</td><td>${esc(r.position)}</td><td>${esc(r.grade)}</td><td>${r.points}</td></tr>`).join('') || '<tr><td colspan="4" style="text-align:center; padding:30px;">No results yet</td></tr>'}</tbody>
+        </table>
+      </div>
+    `;
+  };
+</script>
